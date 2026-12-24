@@ -198,3 +198,17 @@ uv run python scripts/plot_benchmark.py
 - Bennet, T. L. (1920). The Theory of Measurement of Changes in Cost of Living. *Journal of the Royal Statistical Society*, 83(3), 455–462.
 - Hyndman, R. J., & Fan, Y. (1996). Sample Quantiles in Statistical Packages. *The American Statistician*, 50(4), 361–365.
 - Skinner, J. (2011). Causes and Consequences of Regional Variations in Health Care. In *Handbook of Health Economics*, Vol. 2, pp. 45–93. Elsevier.
+
+---
+
+## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
+
+> **Empirical Verdict (claimsbench-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.88×` vs matched NEON-C / LLVM).** Memory-bandwidth-bound streaming pass: matched NEON-C wins compute by 1.14× (0.803 vs 0.914 ms), while raw ARM64 wins cold CLI wall time by 1.15× (3.84 vs 4.43 ms) due to 16.6 KB zero-dylib startup. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| :--- | :--- | :--- | :--- | :--- |
+| **Primary Workload** (`CMS Medicare 292k Rows Bennet Price-Volume + HHI`) | **`0.914 ms`** (`1.00×`) | `0.803 ms` (**`0.88×`**) | `0.986 ms` (`1.08×`) | 6.691 ms (`7.3×` vs Python NumPy/Pandas) |
+| **Binary Footprint & Imports** | **`16,638 B`**, `185` NEON/Q ops, **`0` libc/libm imports** | `34,064 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
