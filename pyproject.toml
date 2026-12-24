@@ -1,0 +1,29 @@
+[project]
+name = "claimsbench-silicon"
+version = "1.0.0"
+description = "Medicare Provider Utilization, Standardized Spending Benchmarking, Exact Midpoint Price-Volume Decomposition & Service HHI in Raw Apple Silicon ARM64+NEON Machine Code"
+authors = [
+    { name = "Md Deluair Hossen", email = "deluair@users.noreply.github.com" },
+]
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "matplotlib>=3.9",
+    "pillow>=10.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP"]
+ignore = ["E501"]

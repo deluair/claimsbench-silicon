@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T14:44:42Z",
+  "sources": {
+    "cms_inpatient_2023": {
+      "name": "CMS Medicare Inpatient Hospitals - by Provider and Service (DY23 / RY25)",
+      "url": "https://data.cms.gov/sites/default/files/2025-05/ca1c9013-8c7c-4560-a4a1-28cf7e43ccc8/MUP_INP_RY25_P03_V10_DY23_PrvSvc.CSV",
+      "release_date": "2025-05-22",
+      "raw_csv_bytes": 38116558,
+      "raw_csv_sha256": "2cbbf1516951d83c62ca4faafa7fe626fec3be9afb41e1e2129524c81c238632",
+      "n_rows": 146427,
+      "n_providers": 2945,
+      "min_discharges_suppression_floor": 11
+    },
+    "cms_inpatient_2024": {
+      "name": "CMS Medicare Inpatient Hospitals - by Provider and Service (DY24 / RY26)",
+      "url": "https://data.cms.gov/sites/default/files/2026-04/828defb5-c9e6-4442-8c1b-f27bc0799daf/MUP_INP_RY26_P03_V10_DY24_PrvSvc.CSV",
+      "release_date": "2026-04-23",
+      "raw_csv_bytes": 37976130,
+      "raw_csv_sha256": "2ab6da15be4cd47c4ecc05e0f54545e4493ee4eea58df626d1aa2e6b19b65e0d",
+      "n_rows": 145879,
+      "n_providers": 2906,
+      "min_discharges_suppression_floor": 11
+    }
+  },
+  "files": {
+    "data/raw/MUP_INP_RY25_P03_V10_DY23_PrvSvc.csv.gz": {
+      "bytes": 4695178,
+      "sha256": "8966e96c29133647cc4057ffab652088368b67a8e5420a56b26ebe8e2496ffaa"
+    },
+    "data/raw/MUP_INP_RY26_P03_V10_DY24_PrvSvc.csv.gz": {
+      "bytes": 4685305,
+      "sha256": "daa6d68c93a82315d10e678e3aea9f67b9833be6c6fb6ac368e1dd66f8de39df"
+    },
+    "data/cms_inpatient_2023_2024.bin": {
+      "bytes": 10570064,
+      "sha256": "9aafc6625180795c1913682bea69366f0063a23ab8b6bd4f086a96acea3e5c90"
+    },
+    "data/cms_inpatient_metadata.json": {
+      "bytes": 1170452,
+      "sha256": "51f2686d2aac65f8a382fbb01d2fe19471548f11a5f6bca7e1e98c0d76f4dce7"
+    }
+  }
+}

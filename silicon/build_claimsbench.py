@@ -1,0 +1,1778 @@
+#!/usr/bin/env python3
+"""Raw Apple Silicon ARM64+NEON Mach-O executable emitter for claimsbench-silicon.
+
+Emits `dist/claimsbench_arm64` directly from raw 32-bit AArch64 + 128-bit NEON FP64
+instruction words — zero C compiler, zero assembler, zero linker, zero libc/libm imports,
+direct XNU `svc #0x80` syscalls, and inline SHA-256 `LC_CODE_SIGNATURE`.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from silicon.arm64 import FP, LR, SP, Arm64Asm  # noqa: E402
+from silicon.macho import emit_macho_arm64  # noqa: E402
+from silicon.protocol import (  # noqa: E402
+    EXIT_BAD_ARGC,
+    EXIT_BAD_INPUT,
+    EXIT_NUMERICAL_DEGENERACY,
+    IN_HEADER_BYTES,
+    IN_MAGIC_VER,
+    MAX_GROUPS,
+    MAX_PROVS,
+    MAX_ROWS,
+    MAX_SERVICES,
+    OUT_HEADER_BYTES,
+    OUT_MAGIC_VER,
+)
+from silicon.runtime_helpers import (  # noqa: E402
+    emit_check_not_same_file_subroutine,
+    emit_exit,
+    emit_mmap_anon,
+    emit_open_lseek_mmap_ro_subroutine,
+    emit_write_file_subroutine,
+)
+
+# 4 KiB anonymous context block anchored in callee-saved register x28
+CTX_REG = 28
+CTX_BYTES = 4096
+
+CTX_IN_PTR = 0x000
+CTX_IN_SIZE = 0x008
+CTX_IN_DEV = 0x010
+CTX_IN_INO = 0x018
+CTX_IN_PATH = 0x020
+CTX_OUT_PATH = 0x028
+CTX_N_ROWS_0 = 0x030
+CTX_N_ROWS_1 = 0x038
+CTX_N_PROV_0 = 0x040
+CTX_N_PROV_1 = 0x048
+CTX_N_SERVICES = 0x050
+CTX_N_GROUPS = 0x058
+CTX_OUT_BUF = 0x060
+CTX_OUT_BYTES = 0x068
+CTX_SC_CALW = 0x070
+CTX_SC_PBAR = 0x078
+CTX_SC_SORT = 0x080
+CTX_SC_GOFF = 0x088
+CTX_SC_GCUR = 0x090
+CTX_SC_GMEM = 0x098
+
+# Period 0 input pointers (7 * 8 B)
+CTX_P0_IN_OFF = 0x0A0
+CTX_P0_IN_GRP = 0x0A8
+CTX_P0_IN_SVC = 0x0B0
+CTX_P0_IN_Q = 0x0B8
+CTX_P0_IN_ALW = 0x0C0
+CTX_P0_IN_SUB = 0x0C8
+CTX_P0_IN_MED = 0x0D0
+
+# Period 1 input pointers (7 * 8 B)
+CTX_P1_IN_OFF = 0x0E0
+CTX_P1_IN_GRP = 0x0E8
+CTX_P1_IN_SVC = 0x0F0
+CTX_P1_IN_Q = 0x0F8
+CTX_P1_IN_ALW = 0x100
+CTX_P1_IN_SUB = 0x108
+CTX_P1_IN_MED = 0x110
+
+# Active period descriptor block populated before _compute_period
+CTX_CUR_N_ROWS = 0x120
+CTX_CUR_N_PROV = 0x128
+CTX_CUR_FULL = 0x130
+CTX_CUR_IN_OFF = 0x138
+CTX_CUR_IN_GRP = 0x140
+CTX_CUR_IN_SVC = 0x148
+CTX_CUR_IN_Q = 0x150
+CTX_CUR_IN_ALW = 0x158
+CTX_CUR_IN_SUB = 0x160
+CTX_CUR_IN_MED = 0x168
+
+CTX_CUR_SVC_Q = 0x170
+CTX_CUR_SVC_C = 0x178
+CTX_CUR_SVC_P = 0x180
+CTX_CUR_GRP_Q = 0x188
+CTX_CUR_GRP_C = 0x190
+
+CTX_CUR_PROV_Q = 0x198
+CTX_CUR_PROV_C = 0x1A0
+CTX_CUR_PROV_CSTD = 0x1A8
+CTX_CUR_PROV_INT = 0x1B0
+CTX_CUR_PROV_HHI = 0x1B8
+CTX_CUR_PROV_ACR = 0x1C0
+CTX_CUR_PROV_MCR = 0x1C8
+CTX_CUR_PROV_ZINT = 0x1D0
+CTX_CUR_PROV_ZACR = 0x1D8
+CTX_CUR_PROV_ZHHI = 0x1E0
+
+CTX_CUR_GRP_CNT = 0x1E8
+CTX_CUR_GRP_IM = 0x1F0
+CTX_CUR_GRP_IV = 0x1F8
+CTX_CUR_GRP_IP90 = 0x200
+CTX_CUR_GRP_IP99 = 0x208
+CTX_CUR_GRP_AM = 0x210
+CTX_CUR_GRP_AV = 0x218
+CTX_CUR_GRP_AP90 = 0x220
+CTX_CUR_GRP_AP99 = 0x228
+CTX_CUR_GRP_HM = 0x230
+CTX_CUR_GRP_HV = 0x238
+CTX_CUR_GRP_HP90 = 0x240
+CTX_CUR_GRP_HP99 = 0x248
+
+CTX_CUR_TOT_C = 0x250
+CTX_CUR_TOT_SUB = 0x258
+CTX_CUR_TOT_MED = 0x260
+CTX_CUR_NP90_ACR = 0x268
+CTX_CUR_NP99_ACR = 0x270
+CTX_CUR_NP90_INT = 0x278
+CTX_CUR_NP99_INT = 0x280
+CTX_CUR_NP90_HHI = 0x288
+CTX_CUR_NP99_HHI = 0x290
+
+# Output array anchors
+CTX_P0_OUT_BASE = 0x2A0
+CTX_P1_OUT_BASE = 0x2A8
+CTX_SVC_Q0 = 0x2B0
+CTX_SVC_C0 = 0x2B8
+CTX_SVC_P0 = 0x2C0
+CTX_SVC_Q1 = 0x2C8
+CTX_SVC_C1 = 0x2D0
+CTX_SVC_P1 = 0x2D8
+CTX_SVC_DC = 0x2E0
+CTX_SVC_VOL = 0x2E8
+CTX_SVC_PRC = 0x2F0
+CTX_SVC_EE = 0x2F8
+
+CTX_GRP_Q0 = 0x300
+CTX_GRP_C0 = 0x308
+CTX_GRP_Q1 = 0x310
+CTX_GRP_C1 = 0x318
+CTX_GRP_DC = 0x320
+CTX_GRP_VOL = 0x328
+CTX_GRP_PRC = 0x330
+CTX_GRP_EE = 0x338
+CTX_GRP_CNT1 = 0x340
+CTX_GRP_IM1 = 0x348
+CTX_GRP_IV1 = 0x350
+CTX_GRP_IP90 = 0x358
+CTX_GRP_IP99 = 0x360
+CTX_GRP_AM1 = 0x368
+CTX_GRP_AV1 = 0x370
+CTX_GRP_AP90 = 0x378
+CTX_GRP_AP99 = 0x380
+CTX_GRP_HM1 = 0x388
+CTX_GRP_HV1 = 0x390
+CTX_GRP_HP90 = 0x398
+CTX_GRP_HP99 = 0x3A0
+
+# Timer & national summaries
+CTX_T_START = 0x3A8
+CTX_FREQ_HZ = 0x3B0
+CTX_TOT_C0 = 0x3B8
+CTX_TOT_SUB0 = 0x3C0
+CTX_TOT_MED0 = 0x3C8
+CTX_TOT_VOL = 0x3D0
+CTX_TOT_PRC = 0x3D8
+CTX_TOT_EE = 0x3E0
+CTX_N_COMMON = 0x3E8
+
+# Bennet call descriptor block
+CTX_BEN_N = 0x400
+CTX_BEN_Q0 = 0x408
+CTX_BEN_C0 = 0x410
+CTX_BEN_Q1 = 0x418
+CTX_BEN_C1 = 0x420
+CTX_BEN_P0 = 0x428
+CTX_BEN_P1 = 0x430
+CTX_BEN_DC = 0x438
+CTX_BEN_VOL = 0x440
+CTX_BEN_PRC = 0x448
+CTX_BEN_EE = 0x450
+
+
+def _emit_align16(asm: Arm64Asm, reg: int, tmp: int) -> None:
+    """Round `reg` up to next 16-byte multiple: reg = (reg + 15) & ~15."""
+    asm.add_imm(reg, reg, 15)
+    asm.mov_imm64(tmp, 0xFFFFFFFFFFFFFFF0)
+    asm.and_reg(reg, reg, tmp)
+
+
+def _emit_check_pos_finite_d(asm: Arm64Asm, d_reg: int, tmp1: int, tmp2: int, bad_lbl: str) -> None:
+    """Branch to `bad_lbl` unless d_reg is strictly positive (> 0.0) and finite (not NaN/Inf)."""
+    asm.fmov_x_d(tmp1, d_reg)
+    asm.cbz(tmp1, bad_lbl)
+    asm.tbnz(tmp1, 63, bad_lbl)
+    asm.ubfx(tmp2, tmp1, 52, 11)
+    asm.cmp_imm(tmp2, 0x7FF)
+    asm.b_cond("eq", bad_lbl)
+
+
+def _emit_check_finite_d(asm: Arm64Asm, d_reg: int, tmp1: int, tmp2: int, bad_lbl: str) -> None:
+    """Branch to `bad_lbl` if d_reg is NaN or +/-Inf."""
+    asm.fmov_x_d(tmp1, d_reg)
+    asm.ubfx(tmp2, tmp1, 52, 11)
+    asm.cmp_imm(tmp2, 0x7FF)
+    asm.b_cond("eq", bad_lbl)
+
+
+def _emit_map_period_subroutine(asm: Arm64Asm) -> None:
+    """Compute 16-byte aligned pointers for a Period payload and store them into ctx.
+
+    Input:  x0 = cur_offset, x1 = n_prov, x2 = n_rows, x3 = dst_ctx_off_base (ptr into ctx)
+    Output: x0 = next_offset
+    Clobbers x4-x12.
+    """
+    asm.label("_map_period")
+    asm.ldr(4, CTX_REG, CTX_IN_PTR)  # x4 = base_ptr
+
+    # 1. prov_offsets: (n_prov + 1) * 4
+    asm.add(5, 4, 0)
+    asm.str(5, 3, 0)
+    asm.add_imm(6, 1, 1)
+    asm.lsl_imm(6, 6, 2)
+    _emit_align16(asm, 6, 7)
+    asm.add(0, 0, 6)
+
+    # 2. prov_group: n_prov * 4
+    asm.add(5, 4, 0)
+    asm.str(5, 3, 8)
+    asm.lsl_imm(6, 1, 2)
+    _emit_align16(asm, 6, 7)
+    asm.add(0, 0, 6)
+
+    # 3. svc_id: n_rows * 4
+    asm.add(5, 4, 0)
+    asm.str(5, 3, 16)
+    asm.lsl_imm(6, 2, 2)
+    _emit_align16(asm, 6, 7)
+    asm.add(0, 0, 6)
+
+    # 4..7: q, p_alw, p_sub, p_med: each n_rows * 8 aligned to 16
+    asm.lsl_imm(8, 2, 3)
+    _emit_align16(asm, 8, 7)
+    for slot_off in (24, 32, 40, 48):
+        asm.add(5, 4, 0)
+        asm.str(5, 3, slot_off)
+        asm.add(0, 0, 8)
+    asm.ret()
+
+
+def _emit_validate_period_subroutine(asm: Arm64Asm) -> None:
+    """Validate CSR offsets, peer groups, strictly increasing svc_id per provider, and FP64 finiteness/signs.
+
+    Input:  x0 = ptr to 7 input pointers in ctx, x1 = n_prov, x2 = n_rows
+    Exits with EXIT_BAD_INPUT (3) on any violation. Preserves x19-x28, FP, LR.
+    """
+    asm.label("_validate_period")
+    asm.stp_pre(FP, LR, SP, -16)
+    asm.ldr(3, 0, 0)   # x3 = prov_offsets
+    asm.ldr(4, 0, 8)   # x4 = prov_group
+    asm.ldr(5, 0, 16)  # x5 = svc_id
+    asm.ldr(6, CTX_REG, CTX_N_SERVICES)
+    asm.ldr(7, CTX_REG, CTX_N_GROUPS)
+
+    # offsets[0] == 0
+    asm.ldr_w(9, 3, 0)
+    asm.cbnz(9, "_val_bad")
+    # offsets[n_prov] == n_rows
+    asm.ldr_w_reg_lsl2(9, 3, 1)
+    asm.cmp(9, 2)
+    asm.b_cond("ne", "_val_bad")
+
+    # Provider loop p = 0..n_prov-1
+    asm.movz(9, 0)  # p
+    asm.label("_val_prov_loop")
+    asm.cmp(9, 1)
+    asm.b_cond("hs", "_val_prov_done")
+    asm.ldr_w_reg_lsl2(10, 3, 9)  # s = offsets[p]
+    asm.add_imm(11, 9, 1)
+    asm.ldr_w_reg_lsl2(11, 3, 11)  # e = offsets[p+1]
+    # require s < e <= n_rows
+    asm.cmp(11, 10)
+    asm.b_cond("ls", "_val_bad")
+    asm.cmp(11, 2)
+    asm.b_cond("hi", "_val_bad")
+    # require prov_group[p] < n_groups
+    asm.ldr_w_reg_lsl2(12, 4, 9)
+    asm.cmp(12, 7)
+    asm.b_cond("hs", "_val_bad")
+
+    # Service ID strictly increasing within [s, e) and < n_services
+    asm.mov(13, 10)  # i = s
+    asm.ldr_w_reg_lsl2(14, 5, 13)  # prev = svc_id[s]
+    asm.cmp(14, 6)
+    asm.b_cond("hs", "_val_bad")
+    asm.add_imm(13, 13, 1)
+    asm.label("_val_svc_loop")
+    asm.cmp(13, 11)
+    asm.b_cond("hs", "_val_svc_done")
+    asm.ldr_w_reg_lsl2(15, 5, 13)  # cur = svc_id[i]
+    asm.cmp(15, 6)
+    asm.b_cond("hs", "_val_bad")
+    asm.cmp(15, 14)
+    asm.b_cond("ls", "_val_bad")  # must be strictly > prev
+    asm.mov(14, 15)
+    asm.add_imm(13, 13, 1)
+    asm.b("_val_svc_loop")
+    asm.label("_val_svc_done")
+
+    asm.add_imm(9, 9, 1)
+    asm.b("_val_prov_loop")
+    asm.label("_val_prov_done")
+
+    # Validate finite & strictly positive q, p_alw, p_sub; finite & >= 0 p_med
+    asm.ldr(3, 0, 24)  # q
+    asm.ldr(4, 0, 32)  # p_alw
+    asm.ldr(5, 0, 40)  # p_sub
+    asm.ldr(6, 0, 48)  # p_med
+    asm.movz(9, 0)     # i = 0
+    asm.label("_val_fp_loop")
+    asm.cmp(9, 2)
+    asm.b_cond("hs", "_val_ok")
+
+    for arr_reg in (3, 4, 5):
+        asm.ldr_post(10, arr_reg, 8)
+        asm.cbz(10, "_val_bad")
+        asm.tbnz(10, 63, "_val_bad")
+        asm.ubfx(11, 10, 52, 11)
+        asm.cmp_imm(11, 0x7FF)
+        asm.b_cond("eq", "_val_bad")
+
+    # p_med: finite (exp != 0x7FF) and >= 0 (if sign bit 63 == 1, remaining 63 bits must be 0)
+    asm.ldr_post(10, 6, 8)
+    asm.ubfx(11, 10, 52, 11)
+    asm.cmp_imm(11, 0x7FF)
+    asm.b_cond("eq", "_val_bad")
+    asm.tbz(10, 63, "_val_med_ok")
+    asm.lsl_imm(11, 10, 1)
+    asm.cbnz(11, "_val_bad")
+    asm.label("_val_med_ok")
+
+    asm.add_imm(9, 9, 1)
+    asm.b("_val_fp_loop")
+
+    asm.label("_val_bad")
+    emit_exit(asm, EXIT_BAD_INPUT)
+
+    asm.label("_val_ok")
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
+def _emit_heapsort_f64_subroutine(asm: Arm64Asm) -> None:
+    """Iterative in-place O(n log n) ascending Heapsort on FP64 array (zero recursion).
+
+    Input:  x0 = double *a, x1 = uint64 n
+    Preserves x19-x28, FP, LR. Clobbers x2-x12, d0-d3.
+    """
+    asm.label("_heapsort_f64")
+    asm.cmp_imm(1, 2)
+    asm.b_cond("cc", "_hs_done")
+    asm.lsr_imm(2, 1, 1)  # x2 = start = n / 2
+    asm.mov(3, 1)         # x3 = end = n
+
+    asm.label("_hs_outer")
+    asm.cmp_imm(3, 1)
+    asm.b_cond("ls", "_hs_done")
+    asm.cbz(2, "_hs_extract")
+    asm.sub_imm(2, 2, 1)  # start--
+    asm.b("_hs_sift_init")
+
+    asm.label("_hs_extract")
+    asm.sub_imm(3, 3, 1)  # end--
+    asm.ldr_d(0, 0, 0)    # d0 = a[0]
+    asm.ldr_d_reg_lsl3(1, 0, 3)  # d1 = a[end]
+    asm.str_d(1, 0, 0)
+    asm.str_d_reg_lsl3(0, 0, 3)
+
+    asm.label("_hs_sift_init")
+    asm.mov(4, 2)  # x4 = root = start
+    asm.label("_hs_sift")
+    asm.lsl_imm(5, 4, 1)
+    asm.add_imm(5, 5, 1)  # x5 = child = 2*root + 1
+    asm.cmp(5, 3)
+    asm.b_cond("hs", "_hs_outer")
+
+    # Check if child + 1 < end and a[child] < a[child + 1]
+    asm.ldr_d_reg_lsl3(1, 0, 5)  # d1 = a[child]
+    asm.add_imm(6, 5, 1)
+    asm.cmp(6, 3)
+    asm.b_cond("hs", "_hs_cmp_root")
+    asm.ldr_d_reg_lsl3(2, 0, 6)  # d2 = a[child+1]
+    asm.fcmp_d(1, 2)
+    asm.b_cond("ge", "_hs_cmp_root")  # ordered >= -> keep left child
+    asm.mov(5, 6)
+    asm.fmov_d(1, 2)
+
+    asm.label("_hs_cmp_root")
+    asm.ldr_d_reg_lsl3(0, 0, 4)  # d0 = a[root]
+    asm.fcmp_d(0, 1)
+    asm.b_cond("ge", "_hs_outer")  # a[root] >= a[child] -> heap property restored
+    asm.str_d_reg_lsl3(1, 0, 4)
+    asm.str_d_reg_lsl3(0, 0, 5)
+    asm.mov(4, 5)
+    asm.b("_hs_sift")
+
+    asm.label("_hs_done")
+    asm.ret()
+
+
+def _emit_linear_pct_subroutine(asm: Arm64Asm) -> None:
+    """Compute Type-7 linear-interpolated percentile on sorted ascending FP64 array.
+
+    Input:  x0 = sorted double *a, x1 = n, d0 = q in [0, 1]
+    Output: d0 = percentile value
+    Clobbers x2-x4, d1-d4.
+    """
+    asm.label("_linear_pct")
+    asm.cbnz(1, "_lp_nonzero")
+    asm.eor_v16b(0, 0, 0)
+    asm.ret()
+
+    asm.label("_lp_nonzero")
+    asm.cmp_imm(1, 1)
+    asm.b_cond("ne", "_lp_general")
+    asm.ldr_d(0, 0, 0)
+    asm.ret()
+
+    asm.label("_lp_general")
+    asm.sub_imm(2, 1, 1)       # x2 = n - 1
+    asm.ucvtf_d_x(1, 2)        # d1 = (double)(n - 1)
+    asm.fmul_d(1, 0, 1)        # d1 = pos = q * (n - 1)
+    asm.fcvtzs_x_d(3, 1)       # x3 = idx = floor(pos) (pos >= 0)
+    asm.add_imm(4, 3, 1)       # x4 = idx + 1
+    asm.cmp(4, 1)
+    asm.b_cond("hs", "_lp_last")
+    asm.ucvtf_d_x(2, 3)        # d2 = (double)idx
+    asm.fsub_d(2, 1, 2)        # d2 = frac = pos - idx
+    asm.ldr_d_reg_lsl3(3, 0, 3)  # d3 = a[idx]
+    asm.ldr_d_reg_lsl3(4, 0, 4)  # d4 = a[idx + 1]
+    asm.fsub_d(4, 4, 3)        # d4 = a[idx+1] - a[idx]
+    asm.fmadd_d(0, 2, 4, 3)    # d0 = a[idx] + frac * (a[idx+1] - a[idx])
+    asm.ret()
+
+    asm.label("_lp_last")
+    asm.ldr_d_reg_lsl3(0, 0, 2)  # a[n - 1]
+    asm.ret()
+
+
+def _emit_zero_u64_loop(asm: Arm64Asm, ptr_reg: int, count_reg: int, idx_reg: int, lbl: str) -> None:
+    """Zero `count_reg` 64-bit words starting at `ptr_reg`."""
+    asm.movz(idx_reg, 0)
+    asm.label(lbl)
+    asm.cmp(idx_reg, count_reg)
+    asm.b_cond("hs", f"{lbl}_done")
+    asm.movz(15, 0)
+    asm.str_reg_lsl3(15, ptr_reg, idx_reg)
+    asm.add_imm(idx_reg, idx_reg, 1)
+    asm.b(lbl)
+    asm.label(f"{lbl}_done")
+
+
+def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
+    """Compute service benchmarks, provider NEON .2d actual/std spend & HHI, and peer-group stats.
+
+    Reads active period descriptor from `ctx` (x28). Preserves x19-x28, FP, LR.
+    """
+    asm.label("_compute_period")
+    asm.stp_pre(FP, LR, SP, -16)
+    asm.stp_pre(19, 20, SP, -16)
+    asm.stp_pre(21, 22, SP, -16)
+    asm.stp_pre(23, 24, SP, -16)
+    asm.stp_pre(25, 26, SP, -16)
+    asm.stp_pre(27, 28, SP, -16)
+
+    asm.ldr(19, CTX_REG, CTX_CUR_N_ROWS)    # x19 = n_rows
+    asm.ldr(20, CTX_REG, CTX_CUR_N_PROV)    # x20 = n_prov
+    asm.ldr(21, CTX_REG, CTX_N_SERVICES)    # x21 = n_services
+    asm.ldr(22, CTX_REG, CTX_N_GROUPS)      # x22 = n_groups
+
+    # Zero svc_Q, svc_C, grp_Q, grp_C, sc_grp_offsets[0..n_groups]
+    asm.ldr(0, CTX_REG, CTX_CUR_SVC_Q)
+    _emit_zero_u64_loop(asm, 0, 21, 1, "_cp_z_sq")
+    asm.ldr(0, CTX_REG, CTX_CUR_SVC_C)
+    _emit_zero_u64_loop(asm, 0, 21, 1, "_cp_z_sc")
+    asm.ldr(0, CTX_REG, CTX_CUR_GRP_Q)
+    _emit_zero_u64_loop(asm, 0, 22, 1, "_cp_z_gq")
+    asm.ldr(0, CTX_REG, CTX_CUR_GRP_C)
+    _emit_zero_u64_loop(asm, 0, 22, 1, "_cp_z_gc")
+
+    asm.ldr(0, CTX_REG, CTX_SC_GOFF)
+    asm.add_imm(2, 22, 1)  # n_groups + 1 uint32s
+    asm.movz(1, 0)
+    asm.label("_cp_z_goff")
+    asm.cmp(1, 2)
+    asm.b_cond("hs", "_cp_z_goff_done")
+    asm.movz(3, 0)
+    asm.str_w_reg_lsl2(3, 0, 1)
+    asm.add_imm(1, 1, 1)
+    asm.b("_cp_z_goff")
+    asm.label("_cp_z_goff_done")
+
+    # ---------------- Pass 1A: 4-wide NEON FP64 row_c_alw[i] = q[i] * p_alw[i] ----------------
+    asm.ldr(0, CTX_REG, CTX_CUR_IN_Q)
+    asm.ldr(1, CTX_REG, CTX_CUR_IN_ALW)
+    asm.ldr(2, CTX_REG, CTX_SC_CALW)
+    asm.mov(3, 19)  # rem = n_rows
+
+    asm.label("_cp_p1a_vec4")
+    asm.cmp_imm(3, 4)
+    asm.b_cond("cc", "_cp_p1a_tail")
+    asm.ldp_q_post(0, 1, 0, 32)
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.fmul_2d(4, 0, 2)
+    asm.fmul_2d(5, 1, 3)
+    asm.stp_q_post(4, 5, 2, 32)
+    asm.sub_imm(3, 3, 4)
+    asm.b("_cp_p1a_vec4")
+
+    asm.label("_cp_p1a_tail")
+    asm.cbz(3, "_cp_p1a_done")
+    asm.ldr_d_post(0, 0, 8)
+    asm.ldr_d_post(1, 1, 8)
+    asm.fmul_d(2, 0, 1)
+    asm.str_d_post(2, 2, 8)
+    asm.sub_imm(3, 3, 1)
+    asm.b("_cp_p1a_tail")
+    asm.label("_cp_p1a_done")
+
+    # ---------------- Pass 1B: Service Totals & NEON .2d Benchmark Prices ----------------
+    asm.ldr(0, CTX_REG, CTX_CUR_IN_SVC)
+    asm.ldr(1, CTX_REG, CTX_CUR_IN_Q)
+    asm.ldr(2, CTX_REG, CTX_SC_CALW)
+    asm.ldr(3, CTX_REG, CTX_CUR_SVC_Q)
+    asm.ldr(4, CTX_REG, CTX_CUR_SVC_C)
+    asm.mov(5, 19)
+    asm.label("_cp_p1b_acc")
+    asm.cbz(5, "_cp_p1b_acc_done")
+    asm.ldr_w_post(6, 0, 4)
+    asm.ldr_d_post(0, 1, 8)
+    asm.ldr_d_post(1, 2, 8)
+    asm.ldr_d_reg_lsl3(2, 3, 6)
+    asm.ldr_d_reg_lsl3(3, 4, 6)
+    asm.fadd_d(2, 2, 0)
+    asm.fadd_d(3, 3, 1)
+    asm.str_d_reg_lsl3(2, 3, 6)
+    asm.str_d_reg_lsl3(3, 4, 6)
+    asm.sub_imm(5, 5, 1)
+    asm.b("_cp_p1b_acc")
+    asm.label("_cp_p1b_acc_done")
+
+    # NEON .2d branchless svc_p[k] = (svc_Q[k] > 0) ? svc_C[k] / svc_Q[k] : 0.0
+    asm.ldr(0, CTX_REG, CTX_CUR_SVC_Q)
+    asm.ldr(1, CTX_REG, CTX_CUR_SVC_C)
+    asm.ldr(2, CTX_REG, CTX_CUR_SVC_P)
+    asm.mov(3, 21)
+    asm.eor_v16b(16, 16, 16)       # v16 = (0.0, 0.0)
+    asm.ldr_q_lit(17, "c_one_2d")  # v17 = (1.0, 1.0)
+    asm.label("_cp_p1b_div2")
+    asm.cmp_imm(3, 2)
+    asm.b_cond("cc", "_cp_p1b_div_tail")
+    asm.ldr_q_post(0, 0, 16)       # v0 = Q
+    asm.ldr_q_post(1, 1, 16)       # v1 = C
+    asm.fcmgt_2d(2, 0, 16)         # v2 = mask (Q > 0)
+    asm.orr_v16b(3, 2, 2)          # v3 = mask
+    asm.bsl_v16b(3, 0, 17)         # v3 = mask ? Q : 1.0
+    asm.fdiv_2d(4, 1, 3)           # v4 = C / safe_Q
+    asm.and_v16b(4, 4, 2)          # v4 = mask ? (C / Q) : 0.0
+    asm.str_q_post(4, 2, 16)
+    asm.sub_imm(3, 3, 2)
+    asm.b("_cp_p1b_div2")
+
+    asm.label("_cp_p1b_div_tail")
+    asm.cbz(3, "_cp_p1b_div_done")
+    asm.ldr_d_post(0, 0, 8)
+    asm.ldr_d_post(1, 1, 8)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_cp_p1b_div_pos")
+    asm.eor_v16b(2, 2, 2)
+    asm.b("_cp_p1b_div_st")
+    asm.label("_cp_p1b_div_pos")
+    asm.fdiv_d(2, 1, 0)
+    asm.label("_cp_p1b_div_st")
+    asm.str_d_post(2, 2, 8)
+    asm.sub_imm(3, 3, 1)
+    asm.b("_cp_p1b_div_tail")
+    asm.label("_cp_p1b_div_done")
+
+    # Gather row_p_bar[i] = svc_p[svc_id[i]] (4-wide unrolled with paired FP64 stores)
+    asm.ldr(0, CTX_REG, CTX_CUR_IN_SVC)
+    asm.ldr(1, CTX_REG, CTX_CUR_SVC_P)
+    asm.ldr(2, CTX_REG, CTX_SC_PBAR)
+    asm.mov(3, 19)
+    asm.label("_cp_gather_pbar4")
+    asm.cmp_imm(3, 4)
+    asm.b_cond("cc", "_cp_gather_pbar")
+    asm.ldr_w(4, 0, 0)
+    asm.ldr_w(5, 0, 4)
+    asm.ldr_w(6, 0, 8)
+    asm.ldr_w(7, 0, 12)
+    asm.add_imm(0, 0, 16)
+    asm.ldr_d_reg_lsl3(0, 1, 4)
+    asm.ldr_d_reg_lsl3(1, 1, 5)
+    asm.ldr_d_reg_lsl3(2, 1, 6)
+    asm.ldr_d_reg_lsl3(3, 1, 7)
+    asm.stp_d_post(0, 1, 2, 16)
+    asm.stp_d_post(2, 3, 2, 16)
+    asm.sub_imm(3, 3, 4)
+    asm.b("_cp_gather_pbar4")
+
+    asm.label("_cp_gather_pbar")
+    asm.cbz(3, "_cp_gather_done")
+    asm.ldr_w_post(4, 0, 4)
+    asm.ldr_d_reg_lsl3(0, 1, 4)
+    asm.str_d_post(0, 2, 8)
+    asm.sub_imm(3, 3, 1)
+    asm.b("_cp_gather_pbar")
+    asm.label("_cp_gather_done")
+
+    # ---------------- Pass 1C: Provider Segmented NEON .2d Reduction & HHI ----------------
+    # x23 = p (0..n_prov-1), d29 = tot_C, d30 = tot_sub, d31 = tot_med
+    asm.eor_v16b(29, 29, 29)
+    asm.eor_v16b(30, 30, 30)
+    asm.eor_v16b(31, 31, 31)
+    asm.movz(23, 0)
+
+    asm.label("_cp_prov_loop")
+    asm.cmp(23, 20)
+    asm.b_cond("hs", "_cp_prov_done")
+
+    asm.ldr(0, CTX_REG, CTX_CUR_IN_OFF)
+    asm.ldr_w_reg_lsl2(24, 0, 23)     # x24 = s
+    asm.add_imm(1, 23, 1)
+    asm.ldr_w_reg_lsl2(25, 0, 1)      # x25 = e
+    asm.sub(26, 25, 24)               # x26 = cnt = e - s
+    asm.lsl_imm(27, 24, 3)            # x27 = s * 8 byte offset
+
+    asm.ldr(1, CTX_REG, CTX_CUR_IN_Q)
+    asm.add(1, 1, 27)
+    asm.ldr(2, CTX_REG, CTX_SC_CALW)
+    asm.add(2, 2, 27)
+    asm.ldr(3, CTX_REG, CTX_SC_PBAR)
+    asm.add(3, 3, 27)
+    asm.ldr(4, CTX_REG, CTX_CUR_IN_SUB)
+    asm.add(4, 4, 27)
+    asm.ldr(5, CTX_REG, CTX_CUR_IN_MED)
+    asm.add(5, 5, 27)
+    asm.mov(6, 26)                    # x6 = rem
+
+    # Zero 10 NEON accumulators v16..v25 (Q0, Q1, C0, C1, S0, S1, U0, U1, M0, M1)
+    for vr in range(16, 26):
+        asm.eor_v16b(vr, vr, vr)
+
+    asm.label("_cp_p1c_vec4")
+    asm.cmp_imm(6, 4)
+    asm.b_cond("cc", "_cp_p1c_combine")
+    asm.ldp_q_post(0, 1, 1, 32)       # q0, q1
+    asm.ldp_q_post(2, 3, 2, 32)       # c_alw0, c_alw1
+    asm.ldp_q_post(4, 5, 3, 32)       # p_bar0, p_bar1
+    asm.ldp_q_post(6, 7, 4, 32)       # p_sub0, p_sub1
+    asm.fadd_2d(16, 16, 0)
+    asm.fadd_2d(17, 17, 1)
+    asm.fadd_2d(18, 18, 2)
+    asm.fadd_2d(19, 19, 3)
+    asm.fmla_2d(20, 0, 4)
+    asm.fmla_2d(21, 1, 5)
+    asm.fmla_2d(22, 0, 6)
+    asm.fmla_2d(23, 1, 7)
+    asm.ldp_q_post(2, 3, 5, 32)       # p_med0, p_med1
+    asm.fmla_2d(24, 0, 2)
+    asm.fmla_2d(25, 1, 3)
+    asm.sub_imm(6, 6, 4)
+    asm.b("_cp_p1c_vec4")
+
+    asm.label("_cp_p1c_combine")
+    asm.fadd_2d(16, 16, 17)
+    asm.fadd_2d(18, 18, 19)
+    asm.fadd_2d(20, 20, 21)
+    asm.fadd_2d(22, 22, 23)
+    asm.fadd_2d(24, 24, 25)
+
+    asm.cmp_imm(6, 2)
+    asm.b_cond("cc", "_cp_p1c_horiz")
+    asm.ldr_q_post(0, 1, 16)
+    asm.ldr_q_post(2, 2, 16)
+    asm.ldr_q_post(4, 3, 16)
+    asm.ldr_q_post(6, 4, 16)
+    asm.ldr_q_post(7, 5, 16)
+    asm.fadd_2d(16, 16, 0)
+    asm.fadd_2d(18, 18, 2)
+    asm.fmla_2d(20, 0, 4)
+    asm.fmla_2d(22, 0, 6)
+    asm.fmla_2d(24, 0, 7)
+    asm.sub_imm(6, 6, 2)
+
+    asm.label("_cp_p1c_horiz")
+    asm.faddp_d(16, 16)  # d16 = sQ
+    asm.faddp_d(18, 18)  # d18 = sC
+    asm.faddp_d(20, 20)  # d20 = sStd
+    asm.faddp_d(22, 22)  # d22 = sSub
+    asm.faddp_d(24, 24)  # d24 = sMed
+
+    asm.cbz(6, "_cp_p1c_check")
+    asm.ldr_d_post(0, 1, 8)
+    asm.ldr_d_post(2, 2, 8)
+    asm.ldr_d_post(4, 3, 8)
+    asm.ldr_d_post(6, 4, 8)
+    asm.ldr_d_post(7, 5, 8)
+    asm.fadd_d(16, 16, 0)
+    asm.fadd_d(18, 18, 2)
+    asm.fmadd_d(20, 0, 4, 20)
+    asm.fmadd_d(22, 0, 6, 22)
+    asm.fmadd_d(24, 0, 7, 24)
+
+    # Zero-denominator & finiteness guard -> exit 11
+    asm.label("_cp_p1c_check")
+    _emit_check_pos_finite_d(asm, 18, 7, 8, "_cp_num_degen")
+    _emit_check_pos_finite_d(asm, 20, 7, 8, "_cp_num_degen")
+    _emit_check_pos_finite_d(asm, 22, 7, 8, "_cp_num_degen")
+    _emit_check_finite_d(asm, 24, 7, 8, "_cp_num_degen")
+
+    # HHI NEON .2d pass: inv_C = 1.0 / sC, HHI = 10000 * sum((row_c_alw[i] * inv_C)^2)
+    asm.ldr_d_lit(0, "c_one_f64")
+    asm.fdiv_d(0, 0, 18)     # d0 = inv_C
+    asm.dup_2d_elem0(26, 0)  # v26 = (inv_C, inv_C)
+    asm.eor_v16b(27, 27, 27)
+    asm.eor_v16b(28, 28, 28)
+
+    asm.ldr(2, CTX_REG, CTX_SC_CALW)
+    asm.add(2, 2, 27)        # p_calw = sc_calw + s*8
+    asm.mov(6, 26)           # rem = cnt
+
+    asm.label("_cp_hhi_vec4")
+    asm.cmp_imm(6, 4)
+    asm.b_cond("cc", "_cp_hhi_combine")
+    asm.ldp_q_post(1, 2, 2, 32)
+    asm.fmul_2d(3, 1, 26)
+    asm.fmul_2d(4, 2, 26)
+    asm.fmla_2d(27, 3, 3)
+    asm.fmla_2d(28, 4, 4)
+    asm.sub_imm(6, 6, 4)
+    asm.b("_cp_hhi_vec4")
+
+    asm.label("_cp_hhi_combine")
+    asm.fadd_2d(27, 27, 28)
+    asm.cmp_imm(6, 2)
+    asm.b_cond("cc", "_cp_hhi_horiz")
+    asm.ldr_q_post(1, 2, 16)
+    asm.fmul_2d(3, 1, 26)
+    asm.fmla_2d(27, 3, 3)
+    asm.sub_imm(6, 6, 2)
+
+    asm.label("_cp_hhi_horiz")
+    asm.faddp_d(27, 27)
+    asm.cbz(6, "_cp_hhi_scale")
+    asm.ldr_d_post(1, 2, 8)
+    asm.fmul_d(3, 1, 0)
+    asm.fmadd_d(27, 3, 3, 27)
+
+    asm.label("_cp_hhi_scale")
+    asm.ldr_d_lit(1, "c_10000_f64")
+    asm.fmul_d(27, 27, 1)    # d27 = HHI_p
+
+    # Ratios: inten = sC / sStd (d17), acr = sC / sSub (d19), mcr = sMed / sC (d21)
+    asm.fdiv_d(17, 18, 20)
+    asm.fdiv_d(19, 18, 22)
+    asm.fdiv_d(21, 24, 18)
+    _emit_check_finite_d(asm, 17, 7, 8, "_cp_num_degen")
+    _emit_check_finite_d(asm, 19, 7, 8, "_cp_num_degen")
+    _emit_check_finite_d(asm, 21, 7, 8, "_cp_num_degen")
+    _emit_check_finite_d(asm, 27, 7, 8, "_cp_num_degen")
+
+    # Store provider outputs at index x23
+    for ctx_off, d_reg in [
+        (CTX_CUR_PROV_Q, 16),
+        (CTX_CUR_PROV_C, 18),
+        (CTX_CUR_PROV_CSTD, 20),
+        (CTX_CUR_PROV_INT, 17),
+        (CTX_CUR_PROV_HHI, 27),
+        (CTX_CUR_PROV_ACR, 19),
+        (CTX_CUR_PROV_MCR, 21),
+    ]:
+        asm.ldr(7, CTX_REG, ctx_off)
+        asm.str_d_reg_lsl3(d_reg, 7, 23)
+
+    # Accumulate national totals
+    asm.fadd_d(29, 29, 18)
+    asm.fadd_d(30, 30, 22)
+    asm.fadd_d(31, 31, 24)
+
+    # Accumulate peer-group totals & count
+    asm.ldr(7, CTX_REG, CTX_CUR_IN_GRP)
+    asm.ldr_w_reg_lsl2(8, 7, 23)  # x8 = g = prov_group[p]
+    asm.ldr(9, CTX_REG, CTX_CUR_GRP_Q)
+    asm.ldr_d_reg_lsl3(0, 9, 8)
+    asm.fadd_d(0, 0, 16)
+    asm.str_d_reg_lsl3(0, 9, 8)
+
+    asm.ldr(9, CTX_REG, CTX_CUR_GRP_C)
+    asm.ldr_d_reg_lsl3(0, 9, 8)
+    asm.fadd_d(0, 0, 18)
+    asm.str_d_reg_lsl3(0, 9, 8)
+
+    asm.ldr(9, CTX_REG, CTX_SC_GOFF)
+    asm.add_imm(10, 8, 1)
+    asm.ldr_w_reg_lsl2(11, 9, 10)
+    asm.add_imm(11, 11, 1)
+    asm.str_w_reg_lsl2(11, 9, 10)
+
+    asm.add_imm(23, 23, 1)
+    asm.b("_cp_prov_loop")
+
+    asm.label("_cp_num_degen")
+    emit_exit(asm, EXIT_NUMERICAL_DEGENERACY)
+
+    asm.label("_cp_prov_done")
+    asm.str_d(29, CTX_REG, CTX_CUR_TOT_C)
+    asm.str_d(30, CTX_REG, CTX_CUR_TOT_SUB)
+    asm.str_d(31, CTX_REG, CTX_CUR_TOT_MED)
+
+    # ---------------- Pass 1D: Peer-Group CSR Build & Benchmarking ----------------
+    asm.ldr(0, CTX_REG, CTX_SC_GOFF)
+    asm.ldr(1, CTX_REG, CTX_SC_GCUR)
+    asm.movz(2, 0)  # g = 0
+    asm.label("_cp_pref_loop")
+    asm.cmp(2, 22)
+    asm.b_cond("hs", "_cp_pref_done")
+    asm.ldr_w_reg_lsl2(3, 0, 2)       # grp_offsets[g]
+    asm.str_w_reg_lsl2(3, 1, 2)       # grp_cursor[g] = grp_offsets[g]
+    asm.add_imm(4, 2, 1)
+    asm.ldr_w_reg_lsl2(5, 0, 4)       # grp_offsets[g+1]
+    asm.add(5, 5, 3)
+    asm.str_w_reg_lsl2(5, 0, 4)
+    asm.add_imm(2, 2, 1)
+    asm.b("_cp_pref_loop")
+    asm.label("_cp_pref_done")
+
+    asm.ldr(0, CTX_REG, CTX_CUR_IN_GRP)
+    asm.ldr(1, CTX_REG, CTX_SC_GCUR)
+    asm.ldr(2, CTX_REG, CTX_SC_GMEM)
+    asm.movz(3, 0)  # p = 0
+    asm.label("_cp_scatter_loop")
+    asm.cmp(3, 20)
+    asm.b_cond("hs", "_cp_scatter_done")
+    asm.ldr_w_reg_lsl2(4, 0, 3)       # g
+    asm.ldr_w_reg_lsl2(5, 1, 4)       # pos = grp_cursor[g]
+    asm.str_w_reg_lsl2(3, 2, 5)       # grp_members[pos] = p
+    asm.add_imm(5, 5, 1)
+    asm.str_w_reg_lsl2(5, 1, 4)
+    asm.add_imm(3, 3, 1)
+    asm.b("_cp_scatter_loop")
+    asm.label("_cp_scatter_done")
+
+    # Loop over peer groups g = 0..n_groups-1 (x23 = g, x24 = full_stats)
+    asm.ldr(24, CTX_REG, CTX_CUR_FULL)
+    asm.movz(23, 0)
+    asm.label("_cp_grp_loop")
+    asm.cmp(23, 22)
+    asm.b_cond("hs", "_cp_grp_done")
+
+    asm.ldr(0, CTX_REG, CTX_SC_GOFF)
+    asm.ldr_w_reg_lsl2(25, 0, 23)     # x25 = s
+    asm.add_imm(1, 23, 1)
+    asm.ldr_w_reg_lsl2(26, 0, 1)      # x26 = e
+    asm.sub(27, 26, 25)               # x27 = cnt
+
+    asm.cbz(24, "_cp_grp_no_cnt_st")
+    asm.ucvtf_d_x(0, 27)
+    asm.ldr(1, CTX_REG, CTX_CUR_GRP_CNT)
+    asm.str_d_reg_lsl3(0, 1, 23)
+    asm.label("_cp_grp_no_cnt_st")
+
+    asm.cbnz(27, "_cp_grp_nonempty")
+    # Empty group: zero all stats if full_stats
+    asm.cbz(24, "_cp_grp_next")
+    asm.eor_v16b(0, 0, 0)
+    for off_stat in (
+        CTX_CUR_GRP_IM, CTX_CUR_GRP_IV, CTX_CUR_GRP_IP90, CTX_CUR_GRP_IP99,
+        CTX_CUR_GRP_AM, CTX_CUR_GRP_AV, CTX_CUR_GRP_AP90, CTX_CUR_GRP_AP99,
+        CTX_CUR_GRP_HM, CTX_CUR_GRP_HV, CTX_CUR_GRP_HP90, CTX_CUR_GRP_HP99,
+    ):
+        asm.ldr(1, CTX_REG, off_stat)
+        asm.str_d_reg_lsl3(0, 1, 23)
+    asm.b("_cp_grp_next")
+
+    asm.label("_cp_grp_nonempty")
+    # Pass 1: means (d16=sum_i, d17=sum_a, d18=sum_h)
+    asm.eor_v16b(16, 16, 16)
+    asm.eor_v16b(17, 17, 17)
+    asm.eor_v16b(18, 18, 18)
+    asm.ldr(0, CTX_REG, CTX_SC_GMEM)
+    asm.ldr(1, CTX_REG, CTX_CUR_PROV_INT)
+    asm.ldr(2, CTX_REG, CTX_CUR_PROV_ACR)
+    asm.ldr(3, CTX_REG, CTX_CUR_PROV_HHI)
+    asm.mov(4, 25)  # j = s
+    asm.label("_cp_gm_loop")
+    asm.cmp(4, 26)
+    asm.b_cond("hs", "_cp_gm_done")
+    asm.ldr_w_reg_lsl2(5, 0, 4)       # p = grp_members[j]
+    asm.ldr_d_reg_lsl3(0, 1, 5)
+    asm.ldr_d_reg_lsl3(1, 2, 5)
+    asm.fadd_d(16, 16, 0)
+    asm.fadd_d(17, 17, 1)
+    asm.cbz(24, "_cp_gm_skip_h")
+    asm.ldr_d_reg_lsl3(2, 3, 5)
+    asm.fadd_d(18, 18, 2)
+    asm.label("_cp_gm_skip_h")
+    asm.add_imm(4, 4, 1)
+    asm.b("_cp_gm_loop")
+    asm.label("_cp_gm_done")
+
+    asm.ucvtf_d_x(3, 27)              # d3 = (double)cnt
+    asm.ldr_d_lit(4, "c_one_f64")
+    asm.fdiv_d(19, 4, 3)              # d19 = inv_cnt
+    asm.fmul_d(16, 16, 19)            # d16 = mi
+    asm.fmul_d(17, 17, 19)            # d17 = ma
+    asm.fmul_d(18, 18, 19)            # d18 = mh
+
+    # Pass 2: centered population variances (d20=vi, d21=va, d22=vh)
+    asm.eor_v16b(20, 20, 20)
+    asm.eor_v16b(21, 21, 21)
+    asm.eor_v16b(22, 22, 22)
+    asm.mov(4, 25)
+    asm.label("_cp_gv_loop")
+    asm.cmp(4, 26)
+    asm.b_cond("hs", "_cp_gv_done")
+    asm.ldr_w_reg_lsl2(5, 0, 4)
+    asm.ldr_d_reg_lsl3(0, 1, 5)
+    asm.fsub_d(0, 0, 16)
+    asm.fmadd_d(20, 0, 0, 20)
+    asm.ldr_d_reg_lsl3(1, 2, 5)
+    asm.fsub_d(1, 1, 17)
+    asm.fmadd_d(21, 1, 1, 21)
+    asm.cbz(24, "_cp_gv_skip_h")
+    asm.ldr_d_reg_lsl3(2, 3, 5)
+    asm.fsub_d(2, 2, 18)
+    asm.fmadd_d(22, 2, 2, 22)
+    asm.label("_cp_gv_skip_h")
+    asm.add_imm(4, 4, 1)
+    asm.b("_cp_gv_loop")
+    asm.label("_cp_gv_done")
+
+    asm.fmul_d(20, 20, 19)            # d20 = vi
+    asm.fmul_d(21, 21, 19)            # d21 = va
+    asm.fmul_d(22, 22, 19)            # d22 = vh
+    asm.fsqrt_d(23, 20)               # d23 = sdi
+    asm.fsqrt_d(24, 21)               # d24 = sda
+    asm.fsqrt_d(25, 22)               # d25 = sdh
+
+    # Pass 3: provider Z-scores within peer group
+    asm.ldr(6, CTX_REG, CTX_CUR_PROV_ZINT)
+    asm.ldr(7, CTX_REG, CTX_CUR_PROV_ZACR)
+    asm.ldr(8, CTX_REG, CTX_CUR_PROV_ZHHI)
+    asm.mov(4, 25)
+    asm.label("_cp_gz_loop")
+    asm.cmp(4, 26)
+    asm.b_cond("hs", "_cp_gz_done")
+    asm.ldr_w_reg_lsl2(5, 0, 4)
+
+    # z_int
+    asm.fcmp_d_zero(23)
+    asm.b_cond("gt", "_cp_gz_i_pos")
+    asm.eor_v16b(0, 0, 0)
+    asm.b("_cp_gz_i_st")
+    asm.label("_cp_gz_i_pos")
+    asm.ldr_d_reg_lsl3(0, 1, 5)
+    asm.fsub_d(0, 0, 16)
+    asm.fdiv_d(0, 0, 23)
+    asm.label("_cp_gz_i_st")
+    asm.str_d_reg_lsl3(0, 6, 5)
+
+    # z_acr
+    asm.fcmp_d_zero(24)
+    asm.b_cond("gt", "_cp_gz_a_pos")
+    asm.eor_v16b(0, 0, 0)
+    asm.b("_cp_gz_a_st")
+    asm.label("_cp_gz_a_pos")
+    asm.ldr_d_reg_lsl3(0, 2, 5)
+    asm.fsub_d(0, 0, 17)
+    asm.fdiv_d(0, 0, 24)
+    asm.label("_cp_gz_a_st")
+    asm.str_d_reg_lsl3(0, 7, 5)
+
+    # z_hhi (only when full_stats == 1)
+    asm.cbz(24, "_cp_gz_skip_h")
+    asm.fcmp_d_zero(25)
+    asm.b_cond("gt", "_cp_gz_h_pos")
+    asm.eor_v16b(0, 0, 0)
+    asm.b("_cp_gz_h_st")
+    asm.label("_cp_gz_h_pos")
+    asm.ldr_d_reg_lsl3(0, 3, 5)
+    asm.fsub_d(0, 0, 18)
+    asm.fdiv_d(0, 0, 25)
+    asm.label("_cp_gz_h_st")
+    asm.str_d_reg_lsl3(0, 8, 5)
+    asm.label("_cp_gz_skip_h")
+
+    asm.add_imm(4, 4, 1)
+    asm.b("_cp_gz_loop")
+    asm.label("_cp_gz_done")
+
+    # If full_stats == 1, store mean/var and compute exact P90 & P99 via Heapsort
+    asm.cbz(24, "_cp_grp_next")
+    for ctx_off, d_reg in [
+        (CTX_CUR_GRP_IM, 16), (CTX_CUR_GRP_IV, 20),
+        (CTX_CUR_GRP_AM, 17), (CTX_CUR_GRP_AV, 21),
+        (CTX_CUR_GRP_HM, 18), (CTX_CUR_GRP_HV, 22),
+    ]:
+        asm.ldr(1, CTX_REG, ctx_off)
+        asm.str_d_reg_lsl3(d_reg, 1, 23)
+
+    for tag, src_off, p90_off, p99_off in [
+        ("int", CTX_CUR_PROV_INT, CTX_CUR_GRP_IP90, CTX_CUR_GRP_IP99),
+        ("acr", CTX_CUR_PROV_ACR, CTX_CUR_GRP_AP90, CTX_CUR_GRP_AP99),
+        ("hhi", CTX_CUR_PROV_HHI, CTX_CUR_GRP_HP90, CTX_CUR_GRP_HP99),
+    ]:
+        asm.ldr(0, CTX_REG, CTX_SC_GMEM)
+        asm.ldr(1, CTX_REG, src_off)
+        asm.ldr(2, CTX_REG, CTX_SC_SORT)
+        asm.movz(3, 0)  # j = 0..cnt-1
+        asm.label(f"_cp_cpy_{tag}")
+        asm.cmp(3, 27)
+        asm.b_cond("hs", f"_cp_cpy_{tag}_done")
+        asm.add(4, 25, 3)
+        asm.ldr_w_reg_lsl2(5, 0, 4)
+        asm.ldr_d_reg_lsl3(0, 1, 5)
+        asm.str_d_reg_lsl3(0, 2, 3)
+        asm.add_imm(3, 3, 1)
+        asm.b(f"_cp_cpy_{tag}")
+        asm.label(f"_cp_cpy_{tag}_done")
+
+        asm.ldr(0, CTX_REG, CTX_SC_SORT)
+        asm.mov(1, 27)
+        asm.bl("_heapsort_f64")
+
+        asm.ldr(0, CTX_REG, CTX_SC_SORT)
+        asm.mov(1, 27)
+        asm.ldr_d_lit(0, "c_p90_f64")
+        asm.bl("_linear_pct")
+        asm.ldr(6, CTX_REG, p90_off)
+        asm.str_d_reg_lsl3(0, 6, 23)
+
+        asm.ldr(0, CTX_REG, CTX_SC_SORT)
+        asm.mov(1, 27)
+        asm.ldr_d_lit(0, "c_p99_f64")
+        asm.bl("_linear_pct")
+        asm.ldr(6, CTX_REG, p99_off)
+        asm.str_d_reg_lsl3(0, 6, 23)
+
+    asm.label("_cp_grp_next")
+    asm.add_imm(23, 23, 1)
+    asm.b("_cp_grp_loop")
+    asm.label("_cp_grp_done")
+
+    # National P90 & P99 for ACR, Intensity, HHI when full_stats == 1
+    asm.cbz(24, "_cp_ret")
+    for tag, src_off, np90_off, np99_off in [
+        ("nat_acr", CTX_CUR_PROV_ACR, CTX_CUR_NP90_ACR, CTX_CUR_NP99_ACR),
+        ("nat_int", CTX_CUR_PROV_INT, CTX_CUR_NP90_INT, CTX_CUR_NP99_INT),
+        ("nat_hhi", CTX_CUR_PROV_HHI, CTX_CUR_NP90_HHI, CTX_CUR_NP99_HHI),
+    ]:
+        asm.ldr(0, CTX_REG, src_off)
+        asm.ldr(1, CTX_REG, CTX_SC_SORT)
+        asm.movz(2, 0)
+        asm.label(f"_cp_cpy_{tag}")
+        asm.cmp(2, 20)
+        asm.b_cond("hs", f"_cp_cpy_{tag}_done")
+        asm.ldr_d_reg_lsl3(0, 0, 2)
+        asm.str_d_reg_lsl3(0, 1, 2)
+        asm.add_imm(2, 2, 1)
+        asm.b(f"_cp_cpy_{tag}")
+        asm.label(f"_cp_cpy_{tag}_done")
+
+        asm.ldr(0, CTX_REG, CTX_SC_SORT)
+        asm.mov(1, 20)
+        asm.bl("_heapsort_f64")
+
+        asm.ldr(0, CTX_REG, CTX_SC_SORT)
+        asm.mov(1, 20)
+        asm.ldr_d_lit(0, "c_p90_f64")
+        asm.bl("_linear_pct")
+        asm.str_d(0, CTX_REG, np90_off)
+
+        asm.ldr(0, CTX_REG, CTX_SC_SORT)
+        asm.mov(1, 20)
+        asm.ldr_d_lit(0, "c_p99_f64")
+        asm.bl("_linear_pct")
+        asm.str_d(0, CTX_REG, np99_off)
+
+    asm.label("_cp_ret")
+    asm.ldp_post(27, 28, SP, 16)
+    asm.ldp_post(25, 26, SP, 16)
+    asm.ldp_post(23, 24, SP, 16)
+    asm.ldp_post(21, 22, SP, 16)
+    asm.ldp_post(19, 20, SP, 16)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
+def _emit_bennet_decompose_subroutine(asm: Arm64Asm) -> None:
+    """NEON .2d branchless Bennet (1920) exact two-period midpoint price-volume decomposition.
+
+    Reads pointers from CTX_BEN_* in ctx (x28).
+    Returns: d0 = sum_vol, d1 = sum_price, d2 = sum_entry_exit, x0 = n_common.
+    Preserves x19-x28, FP, LR.
+    """
+    asm.label("_bennet_decompose")
+    asm.stp_pre(FP, LR, SP, -16)
+    asm.stp_pre(19, 20, SP, -16)
+    asm.stp_pre(21, 22, SP, -16)
+
+    asm.ldr(0, CTX_REG, CTX_BEN_N)
+    asm.ldr(1, CTX_REG, CTX_BEN_Q0)
+    asm.ldr(2, CTX_REG, CTX_BEN_C0)
+    asm.ldr(3, CTX_REG, CTX_BEN_Q1)
+    asm.ldr(4, CTX_REG, CTX_BEN_C1)
+    asm.ldr(5, CTX_REG, CTX_BEN_P0)
+    asm.ldr(6, CTX_REG, CTX_BEN_P1)
+    asm.ldr(7, CTX_REG, CTX_BEN_DC)
+    asm.ldr(9, CTX_REG, CTX_BEN_VOL)
+    asm.ldr(10, CTX_REG, CTX_BEN_PRC)
+    asm.ldr(11, CTX_REG, CTX_BEN_EE)
+    asm.movz(19, 0)  # n_common
+
+    asm.eor_v16b(16, 16, 16)        # v16 = (0.0, 0.0)
+    asm.ldr_q_lit(17, "c_one_2d")   # v17 = (1.0, 1.0)
+    asm.ldr_q_lit(18, "c_half_2d")  # v18 = (0.5, 0.5)
+    asm.eor_v16b(19, 19, 19)        # v19 = sum_vol
+    asm.eor_v16b(20, 20, 20)        # v20 = sum_prc
+    asm.eor_v16b(21, 21, 21)        # v21 = sum_ee
+
+    asm.label("_ben_vec2")
+    asm.cmp_imm(0, 2)
+    asm.b_cond("cc", "_ben_horiz")
+    asm.ldr_q_post(0, 1, 16)        # v0 = q0
+    asm.ldr_q_post(1, 2, 16)        # v1 = c0
+    asm.ldr_q_post(2, 3, 16)        # v2 = q1
+    asm.ldr_q_post(3, 4, 16)        # v3 = c1
+
+    asm.fcmgt_2d(4, 0, 16)          # v4 = m0 (q0 > 0)
+    asm.fcmgt_2d(5, 2, 16)          # v5 = m1 (q1 > 0)
+    asm.and_v16b(6, 4, 5)           # v6 = mb (both > 0)
+
+    # vp0 = m0 ? c0 / q0 : 0
+    asm.orr_v16b(7, 4, 4)
+    asm.bsl_v16b(7, 0, 17)          # safe_q0
+    asm.fdiv_2d(22, 1, 7)
+    asm.and_v16b(22, 22, 4)         # v22 = vp0
+
+    # vp1 = m1 ? c1 / q1 : 0
+    asm.orr_v16b(7, 5, 5)
+    asm.bsl_v16b(7, 2, 17)          # safe_q1
+    asm.fdiv_2d(23, 3, 7)
+    asm.and_v16b(23, 23, 5)         # v23 = vp1
+
+    asm.cbz(5, "_ben_skip_p0_v")
+    asm.str_q_post(22, 5, 16)
+    asm.label("_ben_skip_p0_v")
+    asm.cbz(6, "_ben_skip_p1_v")
+    asm.str_q_post(23, 6, 16)
+    asm.label("_ben_skip_p1_v")
+
+    # vdc = c1 - c0
+    asm.fsub_2d(24, 3, 1)
+    asm.str_q_post(24, 7, 16)
+
+    # vve = mb ? 0.5 * (vp1 + vp0) * (q1 - q0) : 0
+    asm.fadd_2d(25, 23, 22)
+    asm.fmul_2d(25, 25, 18)
+    asm.fsub_2d(26, 2, 0)
+    asm.fmul_2d(25, 25, 26)
+    asm.and_v16b(25, 25, 6)
+
+    # vpe = mb ? 0.5 * (q1 + q0) * (vp1 - vp0) : 0
+    asm.fadd_2d(26, 2, 0)
+    asm.fmul_2d(26, 26, 18)
+    asm.fsub_2d(27, 23, 22)
+    asm.fmul_2d(26, 26, 27)
+    asm.and_v16b(26, 26, 6)
+
+    # vee = mb ? 0 : vdc  (bic vdc, mb)
+    asm.bic_v16b(27, 24, 6)
+
+    asm.str_q_post(25, 9, 16)
+    asm.str_q_post(26, 10, 16)
+    asm.str_q_post(27, 11, 16)
+
+    asm.fadd_2d(19, 19, 25)
+    asm.fadd_2d(20, 20, 26)
+    asm.fadd_2d(21, 21, 27)
+
+    # Count active lanes in mb (each lane is 0 or 0xFFFFFFFFFFFFFFFF)
+    asm.fmov_x_d(12, 6)
+    asm.umov_x_d1(13, 6)
+    asm.lsr_imm(12, 12, 63)
+    asm.lsr_imm(13, 13, 63)
+    asm.add(19, 19, 12)
+    asm.add(19, 19, 13)
+
+    asm.sub_imm(0, 0, 2)
+    asm.b("_ben_vec2")
+
+    asm.label("_ben_horiz")
+    asm.faddp_d(19, 19)
+    asm.faddp_d(20, 20)
+    asm.faddp_d(21, 21)
+
+    # Scalar tail (0 or 1 element)
+    asm.cbz(0, "_ben_done")
+    asm.ldr_d_post(0, 1, 8)  # q0
+    asm.ldr_d_post(1, 2, 8)  # c0
+    asm.ldr_d_post(2, 3, 8)  # q1
+    asm.ldr_d_post(3, 4, 8)  # c1
+    asm.movz(12, 0)          # m0
+    asm.movz(13, 0)          # m1
+
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_ben_t_p0")
+    asm.eor_v16b(22, 22, 22)
+    asm.b("_ben_t_p0_st")
+    asm.label("_ben_t_p0")
+    asm.fdiv_d(22, 1, 0)
+    asm.movz(12, 1)
+    asm.label("_ben_t_p0_st")
+    asm.cbz(5, "_ben_skip_p0_s")
+    asm.str_d_post(22, 5, 8)
+    asm.label("_ben_skip_p0_s")
+
+    asm.fcmp_d_zero(2)
+    asm.b_cond("gt", "_ben_t_p1")
+    asm.eor_v16b(23, 23, 23)
+    asm.b("_ben_t_p1_st")
+    asm.label("_ben_t_p1")
+    asm.fdiv_d(23, 3, 2)
+    asm.movz(13, 1)
+    asm.label("_ben_t_p1_st")
+    asm.cbz(6, "_ben_skip_p1_s")
+    asm.str_d_post(23, 6, 8)
+    asm.label("_ben_skip_p1_s")
+
+    asm.fsub_d(24, 3, 1)     # dc
+    asm.str_d_post(24, 7, 8)
+
+    asm.and_reg(14, 12, 13)
+    asm.cbz(14, "_ben_t_ee")
+    asm.ldr_d_lit(15, "c_half_f64")
+    asm.fadd_d(25, 23, 22)
+    asm.fmul_d(25, 25, 15)
+    asm.fsub_d(26, 2, 0)
+    asm.fmul_d(25, 25, 26)   # ve
+    asm.fadd_d(26, 2, 0)
+    asm.fmul_d(26, 26, 15)
+    asm.fsub_d(27, 23, 22)
+    asm.fmul_d(26, 26, 27)   # pe
+    asm.eor_v16b(27, 27, 27) # ee = 0
+    asm.str_d_post(25, 9, 8)
+    asm.str_d_post(26, 10, 8)
+    asm.str_d_post(27, 11, 8)
+    asm.fadd_d(19, 19, 25)
+    asm.fadd_d(20, 20, 26)
+    asm.add_imm(19, 19, 1)
+    asm.b("_ben_done")
+
+    asm.label("_ben_t_ee")
+    asm.eor_v16b(25, 25, 25)
+    asm.str_d_post(25, 9, 8)
+    asm.str_d_post(25, 10, 8)
+    asm.str_d_post(24, 11, 8)
+    asm.fadd_d(21, 21, 24)
+
+    asm.label("_ben_done")
+    asm.fmov_d(0, 19)
+    asm.fmov_d(1, 20)
+    asm.fmov_d(2, 21)
+    asm.mov(0, 19)
+    asm.ldp_post(21, 22, SP, 16)
+    asm.ldp_post(19, 20, SP, 16)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
+def _emit_copy_ctx_ptrs(asm: Arm64Asm, pairs: list[tuple[int, int]]) -> None:
+    for dst_off, src_off in pairs:
+        asm.ldr(0, CTX_REG, src_off)
+        asm.str(0, CTX_REG, dst_off)
+
+
+def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
+    asm = Arm64Asm()
+
+    # Constants in __const rodata
+    asm.add_f64_const("c_one_f64", 1.0)
+    asm.add_f64_const("c_half_f64", 0.5)
+    asm.add_f64_const("c_10000_f64", 10000.0)
+    asm.add_f64_const("c_p90_f64", 0.90)
+    asm.add_f64_const("c_p99_f64", 0.99)
+    asm.add_f64x2_const("c_one_2d", 1.0, 1.0)
+    asm.add_f64x2_const("c_half_2d", 0.5, 0.5)
+
+    # ---------------- Entry Point (_start) ----------------
+    asm.label("_start")
+    asm.cmp_imm(0, 3)
+    asm.b_cond("eq", "_argc_ok")
+    emit_exit(asm, EXIT_BAD_ARGC)
+    asm.label("_argc_ok")
+
+    asm.ldr(19, 1, 8)   # argv[1] = in_path
+    asm.ldr(20, 1, 16)  # argv[2] = out_path
+
+    # Allocate 4 KiB ctx block -> x28
+    asm.mov_imm64(1, CTX_BYTES)
+    emit_mmap_anon(asm, 1, CTX_REG, err_code=6)
+    asm.str(19, CTX_REG, CTX_IN_PATH)
+    asm.str(20, CTX_REG, CTX_OUT_PATH)
+
+    # Open, fstat64, lseek, mmap input RO (min_size = 128 B)
+    asm.mov(0, 19)
+    asm.mov_imm64(1, IN_HEADER_BYTES)
+    asm.bl("_open_mmap_ro")
+    asm.str(0, CTX_REG, CTX_IN_PTR)
+    asm.str(1, CTX_REG, CTX_IN_SIZE)
+    asm.str(2, CTX_REG, CTX_IN_DEV)
+    asm.str(3, CTX_REG, CTX_IN_INO)
+
+    # Check input != output aliasing BEFORE touching output path (exit 4)
+    asm.ldr(0, CTX_REG, CTX_IN_PATH)
+    asm.ldr(1, CTX_REG, CTX_OUT_PATH)
+    asm.ldr(2, CTX_REG, CTX_IN_DEV)
+    asm.ldr(3, CTX_REG, CTX_IN_INO)
+    asm.bl("_check_not_same_file")
+
+    # ---------------- Header & Bounds Validation (exit 3) ----------------
+    asm.ldr(19, CTX_REG, CTX_IN_PTR)
+    asm.ldr(0, 19, 0)
+    asm.mov_imm64(1, IN_MAGIC_VER)
+    asm.cmp(0, 1)
+    asm.b_cond("ne", "_main_bad_input")
+
+    for idx, ctx_off in [
+        (8, CTX_N_ROWS_0),
+        (16, CTX_N_ROWS_1),
+        (24, CTX_N_PROV_0),
+        (32, CTX_N_PROV_1),
+        (40, CTX_N_SERVICES),
+        (48, CTX_N_GROUPS),
+    ]:
+        asm.ldr(0, 19, idx)
+        asm.str(0, CTX_REG, ctx_off)
+
+    # Bounds checks (unsigned: 1 <= val <= MAX)
+    for ctx_off, max_val in [
+        (CTX_N_ROWS_0, MAX_ROWS),
+        (CTX_N_ROWS_1, MAX_ROWS),
+        (CTX_N_PROV_0, MAX_PROVS),
+        (CTX_N_PROV_1, MAX_PROVS),
+        (CTX_N_SERVICES, MAX_SERVICES),
+        (CTX_N_GROUPS, MAX_GROUPS),
+    ]:
+        asm.ldr(0, CTX_REG, ctx_off)
+        asm.cbz(0, "_main_bad_input")
+        asm.mov_imm64(1, max_val)
+        asm.cmp(0, 1)
+        asm.b_cond("hi", "_main_bad_input")
+
+    # Require n_prov_t <= n_rows_t
+    asm.ldr(0, CTX_REG, CTX_N_PROV_0)
+    asm.ldr(1, CTX_REG, CTX_N_ROWS_0)
+    asm.cmp(0, 1)
+    asm.b_cond("hi", "_main_bad_input")
+    asm.ldr(0, CTX_REG, CTX_N_PROV_1)
+    asm.ldr(1, CTX_REG, CTX_N_ROWS_1)
+    asm.cmp(0, 1)
+    asm.b_cond("hi", "_main_bad_input")
+
+    # Map Period 0 & Period 1 pointers and assert exact file size match
+    asm.mov_imm64(0, IN_HEADER_BYTES)
+    asm.ldr(1, CTX_REG, CTX_N_PROV_0)
+    asm.ldr(2, CTX_REG, CTX_N_ROWS_0)
+    asm.add_imm(3, CTX_REG, CTX_P0_IN_OFF)
+    asm.bl("_map_period")
+
+    asm.ldr(1, CTX_REG, CTX_N_PROV_1)
+    asm.ldr(2, CTX_REG, CTX_N_ROWS_1)
+    asm.add_imm(3, CTX_REG, CTX_P1_IN_OFF)
+    asm.bl("_map_period")
+
+    asm.ldr(1, CTX_REG, CTX_IN_SIZE)
+    asm.cmp(0, 1)
+    asm.b_cond("ne", "_main_bad_input")
+
+    # Validate Period 0 and Period 1 payload contents
+    asm.add_imm(0, CTX_REG, CTX_P0_IN_OFF)
+    asm.ldr(1, CTX_REG, CTX_N_PROV_0)
+    asm.ldr(2, CTX_REG, CTX_N_ROWS_0)
+    asm.bl("_validate_period")
+
+    asm.add_imm(0, CTX_REG, CTX_P1_IN_OFF)
+    asm.ldr(1, CTX_REG, CTX_N_PROV_1)
+    asm.ldr(2, CTX_REG, CTX_N_ROWS_1)
+    asm.bl("_validate_period")
+    asm.b("_main_alloc")
+
+    asm.label("_main_bad_input")
+    emit_exit(asm, EXIT_BAD_INPUT)
+
+    # ---------------- Allocate Output Buffer & Unified Scratchpad ----------------
+    asm.label("_main_alloc")
+    asm.ldr(19, CTX_REG, CTX_N_PROV_0)
+    asm.ldr(20, CTX_REG, CTX_N_PROV_1)
+    asm.ldr(21, CTX_REG, CTX_N_SERVICES)
+    asm.ldr(22, CTX_REG, CTX_N_GROUPS)
+
+    # n_out_f64 = 9*P0 + 10*P1 + 10*K + 21*G
+    asm.movz(1, 9)
+    asm.mul(0, 19, 1)
+    asm.movz(1, 10)
+    asm.madd(0, 20, 1, 0)
+    asm.madd(0, 21, 1, 0)
+    asm.movz(1, 21)
+    asm.madd(0, 22, 1, 0)
+    asm.lsl_imm(0, 0, 3)
+    asm.add_imm(0, 0, OUT_HEADER_BYTES)
+    asm.str(0, CTX_REG, CTX_OUT_BYTES)
+    emit_mmap_anon(asm, 0, 23, err_code=6)  # x23 = out_buf
+    asm.str(23, CTX_REG, CTX_OUT_BUF)
+
+    # Partition output array pointers sequentially starting at out_buf + 192
+    asm.add_imm(24, 23, OUT_HEADER_BYTES)  # x24 = cursor
+    asm.str(24, CTX_REG, CTX_P0_OUT_BASE)
+    asm.movz(1, 9)
+    asm.mul(2, 19, 1)
+    asm.lsl_imm(2, 2, 3)
+    asm.add(24, 24, 2)
+
+    asm.str(24, CTX_REG, CTX_P1_OUT_BASE)
+    asm.movz(1, 10)
+    asm.mul(2, 20, 1)
+    asm.lsl_imm(2, 2, 3)
+    asm.add(24, 24, 2)
+
+    asm.lsl_imm(25, 21, 3)  # K * 8
+    for off_s in (
+        CTX_SVC_Q0, CTX_SVC_C0, CTX_SVC_P0, CTX_SVC_Q1, CTX_SVC_C1,
+        CTX_SVC_P1, CTX_SVC_DC, CTX_SVC_VOL, CTX_SVC_PRC, CTX_SVC_EE,
+    ):
+        asm.str(24, CTX_REG, off_s)
+        asm.add(24, 24, 25)
+
+    asm.lsl_imm(25, 22, 3)  # G * 8
+    for off_g in (
+        CTX_GRP_Q0, CTX_GRP_C0, CTX_GRP_Q1, CTX_GRP_C1,
+        CTX_GRP_DC, CTX_GRP_VOL, CTX_GRP_PRC, CTX_GRP_EE,
+        CTX_GRP_CNT1, CTX_GRP_IM1, CTX_GRP_IV1, CTX_GRP_IP90, CTX_GRP_IP99,
+        CTX_GRP_AM1, CTX_GRP_AV1, CTX_GRP_AP90, CTX_GRP_AP99,
+        CTX_GRP_HM1, CTX_GRP_HV1, CTX_GRP_HP90, CTX_GRP_HP99,
+    ):
+        asm.str(24, CTX_REG, off_g)
+        asm.add(24, 24, 25)
+
+    # Compute max_rows (x25) and max_prov (x26) for unified scratchpad
+    asm.ldr(0, CTX_REG, CTX_N_ROWS_0)
+    asm.ldr(1, CTX_REG, CTX_N_ROWS_1)
+    asm.cmp(0, 1)
+    asm.csel(25, 0, 1, "hs")
+    asm.cmp(19, 20)
+    asm.csel(26, 19, 20, "hs")
+
+    # Scratchpad sizes (each aligned to 16 B):
+    #   row_c_alw: max_rows * 8
+    #   row_p_bar: max_rows * 8
+    #   sort_buf:  max_prov * 8
+    #   grp_off:   (G + 1) * 4
+    #   grp_cur:   G * 4
+    #   grp_mem:   max_prov * 4
+    asm.lsl_imm(2, 25, 3)
+    _emit_align16(asm, 2, 7)      # x2 = sz_row_f64
+    asm.lsl_imm(3, 26, 3)
+    _emit_align16(asm, 3, 7)      # x3 = sz_sort
+    asm.add_imm(4, 22, 1)
+    asm.lsl_imm(4, 4, 2)
+    _emit_align16(asm, 4, 7)      # x4 = sz_goff
+    asm.lsl_imm(5, 22, 2)
+    _emit_align16(asm, 5, 7)      # x5 = sz_gcur
+    asm.lsl_imm(6, 26, 2)
+    _emit_align16(asm, 6, 7)      # x6 = sz_gmem
+
+    asm.add(0, 2, 2)
+    asm.add(0, 0, 3)
+    asm.add(0, 0, 4)
+    asm.add(0, 0, 5)
+    asm.add(0, 0, 6)
+    # Save sizes across mmap_anon in x24..x27? No, compute offsets after mmap in x19-x23 or save to stack!
+    asm.stp_pre(2, 3, SP, -16)
+    asm.stp_pre(4, 5, SP, -16)
+    asm.stp_pre(6, 0, SP, -16)
+    emit_mmap_anon(asm, 0, 10, err_code=6)  # x10 = scratch_base
+    asm.ldp_post(6, 0, SP, 16)
+    asm.ldp_post(4, 5, SP, 16)
+    asm.ldp_post(2, 3, SP, 16)
+
+    asm.str(10, CTX_REG, CTX_SC_CALW)
+    asm.add(10, 10, 2)
+    asm.str(10, CTX_REG, CTX_SC_PBAR)
+    asm.add(10, 10, 2)
+    asm.str(10, CTX_REG, CTX_SC_SORT)
+    asm.add(10, 10, 3)
+    asm.str(10, CTX_REG, CTX_SC_GOFF)
+    asm.add(10, 10, 4)
+    asm.str(10, CTX_REG, CTX_SC_GCUR)
+    asm.add(10, 10, 5)
+    asm.str(10, CTX_REG, CTX_SC_GMEM)
+
+    # Pre-touch anonymous output and scratch pages (16 KiB stride) outside the compute timer
+    # so virtual memory minor page faults do not pollute compute-only CNTVCT_EL0 measurements
+    asm.ldr(0, CTX_REG, CTX_OUT_BUF)
+    asm.ldr(1, CTX_REG, CTX_OUT_BYTES)
+    asm.movz(2, 0)
+    asm.label("_touch_out_loop")
+    asm.cmp(2, 1)
+    asm.b_cond("hs", "_touch_out_done")
+    asm.movz(3, 0)
+    asm.strb_reg(3, 0, 2)
+    asm.add_imm(2, 2, 4, shift12=True)  # += 16384 (0x4000)
+    asm.b("_touch_out_loop")
+    asm.label("_touch_out_done")
+
+    asm.ldr(0, CTX_REG, CTX_SC_CALW)
+    asm.ldr(1, CTX_REG, CTX_SC_GMEM)
+    asm.sub(1, 1, 0)
+    asm.add(1, 1, 6)  # total scratchpad size = (sc_gmem - sc_calw) + sz_gmem
+    asm.movz(2, 0)
+    asm.label("_touch_sc_loop")
+    asm.cmp(2, 1)
+    asm.b_cond("hs", "_touch_sc_done")
+    asm.movz(3, 0)
+    asm.strb_reg(3, 0, 2)
+    asm.add_imm(2, 2, 4, shift12=True)  # += 16384 (0x4000)
+    asm.b("_touch_sc_loop")
+    asm.label("_touch_sc_done")
+
+    # ---------------- Start Hardware Compute Timer ----------------
+    asm.isb()
+    asm.mrs_cntvct(9)
+    asm.mrs_cntfrq(10)
+    asm.str(9, CTX_REG, CTX_T_START)
+    asm.str(10, CTX_REG, CTX_FREQ_HZ)
+
+    # ---------------- Compute Period 0 (full_stats = 0) ----------------
+    _emit_copy_ctx_ptrs(
+        asm,
+        [
+            (CTX_CUR_N_ROWS, CTX_N_ROWS_0),
+            (CTX_CUR_N_PROV, CTX_N_PROV_0),
+            (CTX_CUR_IN_OFF, CTX_P0_IN_OFF),
+            (CTX_CUR_IN_GRP, CTX_P0_IN_GRP),
+            (CTX_CUR_IN_SVC, CTX_P0_IN_SVC),
+            (CTX_CUR_IN_Q, CTX_P0_IN_Q),
+            (CTX_CUR_IN_ALW, CTX_P0_IN_ALW),
+            (CTX_CUR_IN_SUB, CTX_P0_IN_SUB),
+            (CTX_CUR_IN_MED, CTX_P0_IN_MED),
+            (CTX_CUR_SVC_Q, CTX_SVC_Q0),
+            (CTX_CUR_SVC_C, CTX_SVC_C0),
+            (CTX_CUR_SVC_P, CTX_SVC_P0),
+            (CTX_CUR_GRP_Q, CTX_GRP_Q0),
+            (CTX_CUR_GRP_C, CTX_GRP_C0),
+        ],
+    )
+    asm.movz(0, 0)
+    asm.str(0, CTX_REG, CTX_CUR_FULL)
+    asm.str(0, CTX_REG, CTX_CUR_PROV_ZHHI)
+    asm.ldr(1, CTX_REG, CTX_P0_OUT_BASE)
+    asm.ldr(2, CTX_REG, CTX_N_PROV_0)
+    asm.lsl_imm(2, 2, 3)
+    for off_p in (
+        CTX_CUR_PROV_Q, CTX_CUR_PROV_C, CTX_CUR_PROV_CSTD, CTX_CUR_PROV_INT,
+        CTX_CUR_PROV_HHI, CTX_CUR_PROV_ACR, CTX_CUR_PROV_MCR, CTX_CUR_PROV_ZINT, CTX_CUR_PROV_ZACR,
+    ):
+        asm.str(1, CTX_REG, off_p)
+        asm.add(1, 1, 2)
+
+    asm.bl("_compute_period")
+    _emit_copy_ctx_ptrs(
+        asm,
+        [
+            (CTX_TOT_C0, CTX_CUR_TOT_C),
+            (CTX_TOT_SUB0, CTX_CUR_TOT_SUB),
+            (CTX_TOT_MED0, CTX_CUR_TOT_MED),
+        ],
+    )
+
+    # ---------------- Compute Period 1 (full_stats = 1) ----------------
+    _emit_copy_ctx_ptrs(
+        asm,
+        [
+            (CTX_CUR_N_ROWS, CTX_N_ROWS_1),
+            (CTX_CUR_N_PROV, CTX_N_PROV_1),
+            (CTX_CUR_IN_OFF, CTX_P1_IN_OFF),
+            (CTX_CUR_IN_GRP, CTX_P1_IN_GRP),
+            (CTX_CUR_IN_SVC, CTX_P1_IN_SVC),
+            (CTX_CUR_IN_Q, CTX_P1_IN_Q),
+            (CTX_CUR_IN_ALW, CTX_P1_IN_ALW),
+            (CTX_CUR_IN_SUB, CTX_P1_IN_SUB),
+            (CTX_CUR_IN_MED, CTX_P1_IN_MED),
+            (CTX_CUR_SVC_Q, CTX_SVC_Q1),
+            (CTX_CUR_SVC_C, CTX_SVC_C1),
+            (CTX_CUR_SVC_P, CTX_SVC_P1),
+            (CTX_CUR_GRP_Q, CTX_GRP_Q1),
+            (CTX_CUR_GRP_C, CTX_GRP_C1),
+            (CTX_CUR_GRP_CNT, CTX_GRP_CNT1),
+            (CTX_CUR_GRP_IM, CTX_GRP_IM1),
+            (CTX_CUR_GRP_IV, CTX_GRP_IV1),
+            (CTX_CUR_GRP_IP90, CTX_GRP_IP90),
+            (CTX_CUR_GRP_IP99, CTX_GRP_IP99),
+            (CTX_CUR_GRP_AM, CTX_GRP_AM1),
+            (CTX_CUR_GRP_AV, CTX_GRP_AV1),
+            (CTX_CUR_GRP_AP90, CTX_GRP_AP90),
+            (CTX_CUR_GRP_AP99, CTX_GRP_AP99),
+            (CTX_CUR_GRP_HM, CTX_GRP_HM1),
+            (CTX_CUR_GRP_HV, CTX_GRP_HV1),
+            (CTX_CUR_GRP_HP90, CTX_GRP_HP90),
+            (CTX_CUR_GRP_HP99, CTX_GRP_HP99),
+        ],
+    )
+    asm.movz(0, 1)
+    asm.str(0, CTX_REG, CTX_CUR_FULL)
+    asm.ldr(1, CTX_REG, CTX_P1_OUT_BASE)
+    asm.ldr(2, CTX_REG, CTX_N_PROV_1)
+    asm.lsl_imm(2, 2, 3)
+    for off_p in (
+        CTX_CUR_PROV_Q, CTX_CUR_PROV_C, CTX_CUR_PROV_CSTD, CTX_CUR_PROV_INT,
+        CTX_CUR_PROV_HHI, CTX_CUR_PROV_ACR, CTX_CUR_PROV_MCR,
+        CTX_CUR_PROV_ZINT, CTX_CUR_PROV_ZACR, CTX_CUR_PROV_ZHHI,
+    ):
+        asm.str(1, CTX_REG, off_p)
+        asm.add(1, 1, 2)
+
+    asm.bl("_compute_period")
+
+    # ---------------- Exact Bennet Midpoint Price-Volume Decomposition (Services) ----------------
+    _emit_copy_ctx_ptrs(
+        asm,
+        [
+            (CTX_BEN_N, CTX_N_SERVICES),
+            (CTX_BEN_Q0, CTX_SVC_Q0),
+            (CTX_BEN_C0, CTX_SVC_C0),
+            (CTX_BEN_Q1, CTX_SVC_Q1),
+            (CTX_BEN_C1, CTX_SVC_C1),
+            (CTX_BEN_P0, CTX_SVC_P0),
+            (CTX_BEN_P1, CTX_SVC_P1),
+            (CTX_BEN_DC, CTX_SVC_DC),
+            (CTX_BEN_VOL, CTX_SVC_VOL),
+            (CTX_BEN_PRC, CTX_SVC_PRC),
+            (CTX_BEN_EE, CTX_SVC_EE),
+        ],
+    )
+    asm.bl("_bennet_decompose")
+    asm.str_d(0, CTX_REG, CTX_TOT_VOL)
+    asm.str_d(1, CTX_REG, CTX_TOT_PRC)
+    asm.str_d(2, CTX_REG, CTX_TOT_EE)
+    asm.str(0, CTX_REG, CTX_N_COMMON)
+
+    # ---------------- Exact Bennet Midpoint Price-Volume Decomposition (Peer Groups) ----------------
+    _emit_copy_ctx_ptrs(
+        asm,
+        [
+            (CTX_BEN_N, CTX_N_GROUPS),
+            (CTX_BEN_Q0, CTX_GRP_Q0),
+            (CTX_BEN_C0, CTX_GRP_C0),
+            (CTX_BEN_Q1, CTX_GRP_Q1),
+            (CTX_BEN_C1, CTX_GRP_C1),
+            (CTX_BEN_DC, CTX_GRP_DC),
+            (CTX_BEN_VOL, CTX_GRP_VOL),
+            (CTX_BEN_PRC, CTX_GRP_PRC),
+            (CTX_BEN_EE, CTX_GRP_EE),
+        ],
+    )
+    asm.movz(0, 0)
+    asm.str(0, CTX_REG, CTX_BEN_P0)
+    asm.str(0, CTX_REG, CTX_BEN_P1)
+    asm.bl("_bennet_decompose")
+
+    # ---------------- Stop Hardware Compute Timer & Overflow-Safe ns Conversion ----------------
+    asm.isb()
+    asm.mrs_cntvct(9)
+    asm.ldr(10, CTX_REG, CTX_T_START)
+    asm.sub(9, 9, 10)  # x9 = ticks
+    asm.ldr(10, CTX_REG, CTX_FREQ_HZ)  # x10 = freq_hz
+    # compute_ns = (ticks / freq) * 1e9 + ((ticks % freq) * 1e9) / freq
+    asm.udiv(11, 9, 10)        # q = ticks / freq
+    asm.msub(12, 11, 10, 9)    # r = ticks - q * freq
+    asm.mov_imm64(13, 1_000_000_000)
+    asm.mul(14, 11, 13)        # q * 1e9
+    asm.mul(15, 12, 13)        # r * 1e9
+    asm.udiv(15, 15, 10)       # (r * 1e9) / freq
+    asm.add(14, 14, 15)        # x14 = compute_ns
+
+    # ---------------- Populate 192-Byte CBOT Output Header ----------------
+    asm.ldr(19, CTX_REG, CTX_OUT_BUF)
+    asm.mov_imm64(0, OUT_MAGIC_VER)
+    asm.str(0, 19, 0)
+    for out_off, ctx_off in [
+        (8, CTX_N_PROV_0),
+        (16, CTX_N_PROV_1),
+        (24, CTX_N_SERVICES),
+        (32, CTX_N_GROUPS),
+    ]:
+        asm.ldr(0, CTX_REG, ctx_off)
+        asm.str(0, 19, out_off)
+    asm.str(9, 19, 40)   # cntvct_ticks
+    asm.str(10, 19, 48)  # cntfrq_hz
+    asm.str(14, 19, 56)  # compute_ns
+
+    for out_off, ctx_off in [
+        (64, CTX_TOT_C0),
+        (72, CTX_CUR_TOT_C),
+        (80, CTX_TOT_VOL),
+        (88, CTX_TOT_PRC),
+        (96, CTX_TOT_EE),
+        (104, CTX_CUR_NP90_ACR),
+        (112, CTX_CUR_NP99_ACR),
+        (120, CTX_CUR_NP90_INT),
+        (128, CTX_CUR_NP99_INT),
+        (136, CTX_CUR_NP90_HHI),
+        (144, CTX_CUR_NP99_HHI),
+        (152, CTX_TOT_SUB0),
+        (160, CTX_CUR_TOT_SUB),
+        (168, CTX_TOT_MED0),
+        (176, CTX_CUR_TOT_MED),
+        (184, CTX_N_COMMON),
+    ]:
+        asm.ldr(0, CTX_REG, ctx_off)
+        asm.str(0, 19, out_off)
+
+    # ---------------- Write Output File & Exit 0 ----------------
+    asm.ldr(0, CTX_REG, CTX_OUT_PATH)
+    asm.ldr(1, CTX_REG, CTX_OUT_BUF)
+    asm.ldr(2, CTX_REG, CTX_OUT_BYTES)
+    asm.bl("_write_file")
+    emit_exit(asm, 0)
+
+    # ---------------- Subroutines ----------------
+    emit_open_lseek_mmap_ro_subroutine(asm)
+    emit_check_not_same_file_subroutine(asm)
+    emit_write_file_subroutine(asm)
+    _emit_map_period_subroutine(asm)
+    _emit_validate_period_subroutine(asm)
+    _emit_heapsort_f64_subroutine(asm)
+    _emit_linear_pct_subroutine(asm)
+    _emit_compute_period_subroutine(asm)
+    _emit_bennet_decompose_subroutine(asm)
+
+    machine_bytes, code_len = asm.assemble()
+    dst = out_path or (ROOT / "dist" / "claimsbench_arm64")
+    info = emit_macho_arm64(machine_bytes, code_len, dst, identifier="claimsbench_arm64")
+    return info
+
+
+if __name__ == "__main__":
+    meta = build_claimsbench_binary()
+    print(
+        f"Built {meta['binary']}: {meta['total_bytes']:,} B "
+        f"({meta['code_bytes']:,} B code / {meta['instruction_count']:,} insns, "
+        f"{meta['rodata_bytes']} B rodata) sha256={meta['sha256']}"
+    )
