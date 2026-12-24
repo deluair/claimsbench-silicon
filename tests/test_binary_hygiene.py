@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import pathlib
 import re
@@ -41,13 +40,31 @@ def test_disassembly_neon_and_safety_guards() -> None:
     bad_fp = [ln for ln in lines if forbidden.search(ln)]
     assert not bad_fp, "Forbidden FP instructions found:\n" + "\n".join(bad_fp[:10])
 
-    # Reg-31 / SP / XZR / WZR misuse scan across entire disassembly
-    reg31_bad = re.compile(
-        r"\b(mov\s+[xw]\d+,\s*sp|orr\s+[^,]+,\s*[^,]+,\s*sp|sub\s+[xw]\d+,\s*[xw]\d+,\s*sp|"
-        r"add\s+sp,\s*xzr|mov\s+sp,\s*xzr|str\s+[^,]+,\s*\[xzr|ldr\s+[^,]+,\s*\[xzr)\b"
+    # Full Reg-31 / SP / XZR / WZR misuse scan across entire disassembly:
+    # - Disallow any unexpected xzr/wzr operand anywhere in disassembly
+    # - Allow `sp` ONLY in standard stack prologue/epilogue/local-frame ops (`add/sub sp, sp, #imm`,
+    #   `add xN, sp, #imm`, `ldr/str/stp/ldp ..., [sp...]`)
+    insn_lines = [ln for ln in lines if ln.startswith("00000001") and "\t" in ln]
+    bad_r31: list[str] = []
+    zreg_re = re.compile(r"\b[xw]zr\b")
+    sp_re = re.compile(r"\bsp\b")
+    allowed_sp_re = re.compile(
+        r"\t(?:(?:add|sub)\s+sp,\s*sp,\s*#0x[0-9a-f]+|"
+        r"add\s+x\d+,\s*sp,\s*#0x[0-9a-f]+|"
+        r"(?:ldr|str|stp|ldp)\s+[^[]+\[sp(?:,\s*#-?0x[0-9a-f]+)?\][!]?(?:,\s*#-?0x[0-9a-f]+)?)$"
     )
-    bad_r31 = [ln for ln in lines if reg31_bad.search(ln)]
-    assert not bad_r31, "Reg-31 / SP hazards found:\n" + "\n".join(bad_r31[:10])
+    for ln in insn_lines:
+        if zreg_re.search(ln):
+            bad_r31.append(f"unexpected zero-reg: {ln}")
+        elif sp_re.search(ln) and not allowed_sp_re.search(ln):
+            bad_r31.append(f"unexpected sp use: {ln}")
+    assert not bad_r31, "Reg-31 / SP / XZR / WZR hazards found:\n" + "\n".join(bad_r31[:10])
+
+    # Verify TOCTOU-free output open/fstat64/ftruncate path (NO SYS_STAT64=338 and NO O_TRUNC=0x601!)
+    assert not any("#0x152" in ln for ln in insn_lines), "Racy SYS_STAT64 (338 / 0x152) must not be emitted"
+    assert not any("#0x601" in ln for ln in insn_lines), "Racy O_WRONLY|O_CREAT|O_TRUNC (0x601) must not be emitted"
+    assert any("#0xc9" in ln for ln in insn_lines), "SYS_FTRUNCATE (201 / 0xc9) missing from output writer"
+    assert any("#0x153" in ln for ln in insn_lines), "SYS_FSTAT64 (339 / 0x153) missing from descriptor verification"
 
     # Reserved macOS platform register x18/w18 must never be touched
     x18_re = re.compile(r"\b[xw]18\b")
@@ -64,30 +81,68 @@ def test_disassembly_neon_and_safety_guards() -> None:
     assert any("\tisb" in ln for ln in lines), "ISB pipeline barrier missing before timer read"
 
 
-def test_manifest_pinned_hashes_readonly() -> None:
+def test_manifest_pinned_hashes_readonly(tmp_path: pathlib.Path) -> None:
+    from scripts.fetch_data import EXPECTED_PINNED_FILES, EXPECTED_RAW_SOURCES, verify_manifest
+
     manifest_path = REPO_ROOT / "data" / "manifest.json"
     assert manifest_path.exists()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = manifest["files"]
-    assert len(files) >= 4
-    assert "data/cms_inpatient_2023_2024.bin" in files
-    for rel, meta in files.items():
-        p = REPO_ROOT / rel
-        assert p.exists(), f"Missing pinned file: {rel}"
-        raw = p.read_bytes()
-        assert hashlib.sha256(raw).hexdigest() == meta["sha256"], f"SHA-256 mismatch for {rel}"
-        assert len(raw) == meta["bytes"], f"Byte-length mismatch for {rel}"
+    assert set(files.keys()) == EXPECTED_PINNED_FILES
+    assert set(manifest["sources"].keys()) == set(EXPECTED_RAW_SOURCES.keys())
+    assert verify_manifest() == 0
+
+    # Fail-closed check: incomplete manifest (missing 1 file) MUST fail
+    incomplete = json.loads(manifest_path.read_text(encoding="utf-8"))
+    incomplete["files"].pop("data/cms_inpatient_metadata.json")
+    bad_m = tmp_path / "incomplete_manifest.json"
+    bad_m.write_text(json.dumps(incomplete), encoding="utf-8")
+    assert verify_manifest(bad_m) != 0
+
+    # Fail-closed check: extra unexpected entry MUST fail
+    extra = json.loads(manifest_path.read_text(encoding="utf-8"))
+    extra["files"]["README.md"] = {"bytes": 1, "sha256": "0" * 64}
+    extra_m = tmp_path / "extra_manifest.json"
+    extra_m.write_text(json.dumps(extra), encoding="utf-8")
+    assert verify_manifest(extra_m) != 0
+
+    # Fail-closed check: corrupt raw CSV digest MUST fail
+    bad_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    bad_raw["sources"]["cms_inpatient_2023"]["raw_csv_sha256"] = "0" * 64
+    bad_raw_m = tmp_path / "bad_raw_manifest.json"
+    bad_raw_m.write_text(json.dumps(bad_raw), encoding="utf-8")
+    assert verify_manifest(bad_raw_m) != 0
+
+    # Fail-closed check: --verify --refresh MUST be mutually exclusive (exit != 0, no writes)
+    mut = subprocess.run(
+        ["python3", str(REPO_ROOT / "scripts" / "fetch_data.py"), "--verify", "--refresh"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert mut.returncode != 0
 
 
 def test_zero_workflows_and_zero_personal_leaks() -> None:
     wf_dir = REPO_ROOT / ".github" / "workflows"
     assert not wf_dir.exists(), ".github/workflows must not exist (CI Local rule)"
 
+    # Build sensitive pattern dynamically so this test file itself contains zero literal leaks
+    host_tokens = [
+        "mac" + "mini",
+        "dulal" + "m5",
+        "dulal" + "m4",
+        "agent" + "box",
+        "mddeluair" + "hossen",
+        "rat" + "na",
+    ]
     leak_re = re.compile(
         r"/" + r"Users/[A-Za-z0-9_.-]+|"
         r"/" + r"Volumes/[A-Za-z0-9_.-]+|"
         r"@gmail\.com|"
-        r"\$HOME/dotfiles|~/dotfiles"
+        r"\$HOME/dotfiles|~/dotfiles|"
+        + r"\b(?:" + "|".join(host_tokens) + r")\b",
+        re.IGNORECASE,
     )
     exts = {".py", ".c", ".h", ".md", ".toml", ".json", ".sh"}
     leaks: list[str] = []

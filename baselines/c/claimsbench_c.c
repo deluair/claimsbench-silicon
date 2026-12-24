@@ -2,7 +2,7 @@
  * claimsbench_c.c - Matched Scalar-C baseline for claimsbench-silicon.
  *
  * Compiled with:
- *   clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror \
+ *   clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror \
  *         baselines/c/claimsbench_c.c -lm -o build/claimsbench_c
  *
  * Runs the exact same algorithm, CBEN/CBOT wire protocol, input/aliasing guards,
@@ -81,6 +81,17 @@ static inline int is_finite_f64(double x) {
     uint64_t b;
     memcpy(&b, &x, sizeof(b));
     return ((b >> 52) & 0x7FFULL) != 0x7FFULL;
+}
+
+static int check_all_finite(const double *a, uint64_t n) {
+    for (uint64_t i = 0; i < n; ++i) {
+        uint64_t b;
+        memcpy(&b, &a[i], sizeof(b));
+        if ((b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 typedef struct {
@@ -456,29 +467,22 @@ int main(int argc, char **argv) {
     const char *in_path = argv[1];
     const char *out_path = argv[2];
 
-    int fd = open(in_path, O_RDONLY);
-    if (fd < 0) return 2;
+    int in_fd = open(in_path, O_RDONLY);
+    if (in_fd < 0) return 2;
     struct stat st_in;
-    if (fstat(fd, &st_in) != 0) { close(fd); return 2; }
-    off_t fsz = lseek(fd, 0, SEEK_END);
-    if (fsz < (off_t)IN_HDR_BYTES) { close(fd); return 2; }
+    if (fstat(in_fd, &st_in) != 0) { close(in_fd); return 2; }
+    off_t fsz = lseek(in_fd, 0, SEEK_END);
+    if (fsz < (off_t)IN_HDR_BYTES) { close(in_fd); return 2; }
     size_t file_size = (size_t)fsz;
 
-    void *mapped = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) return 2;
+    void *mapped = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, in_fd, 0);
+    if (mapped == MAP_FAILED) { close(in_fd); return 2; }
 
-    /* Input == Output aliasing guard before any O_TRUNC */
+    /* Fast exact-path aliasing reject; authoritative TOCTOU-free fstat check runs at open/write */
     if (strcmp(in_path, out_path) == 0) {
         munmap(mapped, file_size);
+        close(in_fd);
         return 4;
-    }
-    struct stat st_out;
-    if (stat(out_path, &st_out) == 0) {
-        if (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino) {
-            munmap(mapped, file_size);
-            return 4;
-        }
     }
 
     const uint64_t *hdr = (const uint64_t *)mapped;
@@ -514,8 +518,8 @@ int main(int argc, char **argv) {
 
     uint64_t n_out_f64 = 9ULL * n_prov_0 + 10ULL * n_prov_1 + 10ULL * n_services + 21ULL * n_groups;
     size_t out_bytes = (size_t)(OUT_HDR_BYTES + n_out_f64 * 8ULL);
-    uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
-    if (!out_buf) { munmap(mapped, file_size); return 6; }
+    uint8_t *out_buf = (uint8_t *)malloc(out_bytes);
+    if (!out_buf) { munmap(mapped, file_size); close(in_fd); return 6; }
 
     uint64_t max_rows = (n_rows_0 > n_rows_1) ? n_rows_0 : n_rows_1;
     uint64_t max_prov = (n_prov_0 > n_prov_1) ? n_prov_0 : n_prov_1;
@@ -595,11 +599,16 @@ int main(int argc, char **argv) {
     double tot_vol = 0.0, tot_prc = 0.0, tot_ee = 0.0;
     uint64_t n_common_svc = 0ULL;
 
-    /* Pre-touch scratch pages outside compute timer so page faults are excluded identically */
+    /* Pre-touch ALL output and scratch pages identically to ARM64 before starting compute timer */
+    memset(out_buf, 0, out_bytes);
     memset(sc.row_c_alw, 0, (size_t)(max_rows * sizeof(double)));
     memset(sc.row_p_bar, 0, (size_t)(max_rows * sizeof(double)));
     memset(sc.sort_buf, 0, (size_t)(max_prov * sizeof(double)));
+    memset(sc.grp_offsets, 0, (size_t)((n_groups + 1ULL) * sizeof(uint32_t)));
+    memset(sc.grp_cursor, 0, (size_t)(n_groups * sizeof(uint32_t)));
     memset(sc.grp_members, 0, (size_t)(max_prov * sizeof(uint32_t)));
+    __asm__ __volatile__("" : : "r"(out_buf), "r"(sc.row_c_alw), "r"(sc.row_p_bar),
+                         "r"(sc.sort_buf), "r"(sc.grp_offsets), "r"(sc.grp_cursor), "r"(sc.grp_members) : "memory");
 
     uint64_t t_start = read_cntvct();
     uint64_t freq_hz = read_cntfrq();
@@ -636,20 +645,7 @@ int main(int argc, char **argv) {
         NULL, NULL, NULL, NULL
     );
 
-    uint64_t t_end = read_cntvct();
-    uint64_t ticks = t_end - t_start;
-    uint64_t compute_ns = ticks_to_ns(ticks, freq_hz);
-
     uint64_t *ohdr_u = (uint64_t *)out_buf;
-    ohdr_u[0] = OUT_MAGIC_VER;
-    ohdr_u[1] = n_prov_0;
-    ohdr_u[2] = n_prov_1;
-    ohdr_u[3] = n_services;
-    ohdr_u[4] = n_groups;
-    ohdr_u[5] = ticks;
-    ohdr_u[6] = freq_hz;
-    ohdr_u[7] = compute_ns;
-
     double *ohdr_f = (double *)(out_buf + 64);
     ohdr_f[0]  = tot_c0;
     ohdr_f[1]  = tot_c1;
@@ -668,19 +664,56 @@ int main(int argc, char **argv) {
     ohdr_f[14] = tot_med_1;
     ohdr_u[23] = n_common_svc;
 
-    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out_fd < 0) return 4;
+    /* Full post-compute IEEE-754 0x7FF finiteness guard across ALL 15 header + all payload FP64 values */
+    if (!check_all_finite(ohdr_f, 15ULL) ||
+        !check_all_finite((const double *)(out_buf + OUT_HDR_BYTES), n_out_f64)) {
+        return 11;
+    }
+
+    uint64_t t_end = read_cntvct();
+    uint64_t ticks = t_end - t_start;
+    uint64_t compute_ns = ticks_to_ns(ticks, freq_hz);
+
+    ohdr_u[0] = OUT_MAGIC_VER;
+    ohdr_u[1] = n_prov_0;
+    ohdr_u[2] = n_prov_1;
+    ohdr_u[3] = n_services;
+    ohdr_u[4] = n_groups;
+    ohdr_u[5] = ticks;
+    ohdr_u[6] = freq_hz;
+    ohdr_u[7] = compute_ns;
+
+    /* TOCTOU-free output aliasing guard: open without O_TRUNC, fstat(out_fd), compare, THEN ftruncate */
+    int out_fd = open(out_path, O_WRONLY | O_CREAT, 0644);
+    if (out_fd < 0) { close(in_fd); return 4; }
+    struct stat st_out;
+    if (fstat(out_fd, &st_out) != 0) {
+        close(out_fd);
+        close(in_fd);
+        return 4;
+    }
+    if (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino) {
+        close(out_fd);
+        close(in_fd);
+        return 4;
+    }
+    if (ftruncate(out_fd, 0) != 0) {
+        close(out_fd);
+        close(in_fd);
+        return 5;
+    }
     size_t written = 0;
     while (written < out_bytes) {
         ssize_t n = write(out_fd, out_buf + written, out_bytes - written);
-        if (n <= 0) { close(out_fd); return 5; }
+        if (n <= 0) { close(out_fd); close(in_fd); return 5; }
         written += (size_t)n;
     }
-    close(out_fd);
+    if (close(out_fd) != 0) { close(in_fd); return 5; }
 
     free(sc.row_c_alw); free(sc.row_p_bar);
     free(sc.sort_buf); free(sc.grp_offsets); free(sc.grp_cursor); free(sc.grp_members);
     free(out_buf);
     munmap(mapped, file_size);
+    close(in_fd);
     return 0;
 }

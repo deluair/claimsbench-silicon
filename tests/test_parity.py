@@ -8,6 +8,8 @@ import hashlib
 import io
 import os
 import pathlib
+import resource
+import signal
 import struct
 import subprocess
 
@@ -15,19 +17,24 @@ import numpy as np
 import pytest
 
 from baselines.oracle import run_oracle, run_oracle_from_file
+from silicon.arm64 import Arm64Asm
+from silicon.macho import emit_macho_arm64
 from silicon.protocol import (
+    EXIT_ALLOC_ERROR,
     EXIT_BAD_ARGC,
     EXIT_BAD_INPUT,
     EXIT_IO_ERROR,
     EXIT_NUMERICAL_DEGENERACY,
     EXIT_OK,
     EXIT_OUT_OPEN_OR_ALIAS,
+    EXIT_OUT_WRITE_ERROR,
     IN_HEADER_BYTES,
     MAX_ROWS,
     pack_input_binary,
     unpack_input_binary,
     unpack_output_binary,
 )
+from silicon.runtime_helpers import emit_exit, emit_mmap_anon
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CMS_BIN = REPO_ROOT / "data" / "cms_inpatient_2023_2024.bin"
@@ -134,6 +141,7 @@ def _assert_outputs_match(a: dict, b: dict, *, tol_rel: float = 1e-12, tol_ratio
         "intensity",
         "acr",
         "mcr",
+        "hhi",
         "z_int",
         "z_acr",
         "z_hhi",
@@ -145,6 +153,9 @@ def _assert_outputs_match(a: dict, b: dict, *, tol_rel: float = 1e-12, tol_ratio
         "acr_var_1",
         "acr_p90_1",
         "acr_p99_1",
+        "hhi_mean_1",
+        "hhi_p90_1",
+        "hhi_p99_1",
     }
     for sec in ("p0", "p1", "svc", "grp"):
         for k in b[sec]:
@@ -154,18 +165,22 @@ def _assert_outputs_match(a: dict, b: dict, *, tol_rel: float = 1e-12, tol_ratio
             rel = float(np.max(diff / np.maximum(np.abs(bv), 1.0)))
             assert rel < tol_rel, f"{sec}.{k} rel err {rel:.3e} >= {tol_rel:.3e}"
             if k in ratio_keys:
-                mabs = float(np.max(diff))
-                assert mabs < tol_ratio_abs, f"{sec}.{k} abs err {mabs:.3e} >= {tol_ratio_abs:.3e}"
+                scale = 10000.0 if k.startswith("hhi") else 1.0
+                mabs = float(np.max(diff)) / scale
+                assert mabs < tol_ratio_abs, f"{sec}.{k} scaled abs err {mabs:.3e} >= {tol_ratio_abs:.3e}"
 
 
 def test_cms_full_dataset_parity_and_bennet_identity(tmp_path: pathlib.Path) -> None:
     ora = run_oracle_from_file(CMS_BIN)
     results = {}
+    raw_outputs = {}
     for name, bin_path in NATIVE_BINS:
         out_p = tmp_path / f"out_{name}.bin"
         proc = subprocess.run([str(bin_path), str(CMS_BIN), str(out_p)], capture_output=True)
         assert proc.returncode == EXIT_OK, f"{name} failed with rc={proc.returncode}"
-        out = unpack_output_binary(out_p.read_bytes())
+        raw_bytes = out_p.read_bytes()
+        raw_outputs[name] = raw_bytes
+        out = unpack_output_binary(raw_bytes)
         assert out["cntfrq_hz"] > 0 and out["compute_ns"] > 0
         _assert_outputs_match(out, ora, tol_rel=1e-12, tol_ratio_abs=1e-12)
 
@@ -190,8 +205,10 @@ def test_cms_full_dataset_parity_and_bennet_identity(tmp_path: pathlib.Path) -> 
         assert float(np.max(out["p1"]["hhi"])) <= 10000.0 + 1e-9
         results[name] = out
 
-    # Cross-check ARM64 vs NEON-C to machine precision (< 1e-13)
-    _assert_outputs_match(results["arm64"], results["neon_c"], tol_rel=1e-13, tol_ratio_abs=1e-13)
+    # Require exact BITWISE IDENTITY between ARM64 and NEON-C (all bytes outside timer fields [40:64])
+    arm_payload = raw_outputs["arm64"][:40] + raw_outputs["arm64"][64:]
+    neonc_payload = raw_outputs["neon_c"][:40] + raw_outputs["neon_c"][64:]
+    assert arm_payload == neonc_payload, "ARM64 and NEON-C outputs are NOT bit-for-bit identical!"
 
 
 def test_raw_csv_cross_check_and_suppression_rules() -> None:
@@ -316,13 +333,18 @@ def test_deterministic_exit_codes_adversarial(
     struct.pack_into("<I", b_off, IN_HEADER_BYTES, 1)
     bad_cases.append(("bad_offset0", bytes(b_off)))
 
-    # Unsorted & duplicate svc_id within a provider
-    bad_cases.append(("unsorted_svc", _make_valid_synthetic_input(p0_svc=[3, 1, 0, 1, 2])))
-    bad_cases.append(("dup_svc", _make_valid_synthetic_input(p0_svc=[0, 1, 1, 1, 2])))
-    bad_cases.append(("oob_svc", _make_valid_synthetic_input(p0_svc=[0, 1, 99, 1, 2])))
-    bad_cases.append(("oob_grp", _make_valid_synthetic_input(p0_grp=[0, 99])))
+    # Unsorted, duplicate, out-of-bounds keys in BOTH Period 0 and Period 1
+    bad_cases.append(("p0_unsorted_svc", _make_valid_synthetic_input(p0_svc=[3, 1, 0, 1, 2])))
+    bad_cases.append(("p0_dup_svc", _make_valid_synthetic_input(p0_svc=[0, 1, 1, 1, 2])))
+    bad_cases.append(("p0_oob_svc", _make_valid_synthetic_input(p0_svc=[0, 1, 99, 1, 2])))
+    bad_cases.append(("p0_oob_grp", _make_valid_synthetic_input(p0_grp=[0, 99])))
+    bad_cases.append(("p1_bad_off", _make_valid_synthetic_input(p1_off=[0, 6, 5, 8])))
+    bad_cases.append(("p1_unsorted_svc", _make_valid_synthetic_input(p1_svc=[0, 3, 2, 1, 4, 1, 0, 4])))
+    bad_cases.append(("p1_dup_svc", _make_valid_synthetic_input(p1_svc=[0, 1, 1, 3, 4, 1, 0, 4])))
+    bad_cases.append(("p1_oob_svc", _make_valid_synthetic_input(p1_svc=[0, 1, 2, 3, 99, 1, 0, 4])))
+    bad_cases.append(("p1_oob_grp", _make_valid_synthetic_input(p1_grp=[0, 0, 99])))
 
-    # Non-finite & non-positive floats: NaN, +Inf, -Inf, 0.0, -0.0, -5.0
+    # Non-finite & non-positive floats: NaN, +Inf, -Inf, 0.0, -0.0, -5.0 in Period 0 AND Period 1
     for tag, bad_val in [
         ("nan", float("nan")),
         ("pos_inf", float("inf")),
@@ -331,11 +353,15 @@ def test_deterministic_exit_codes_adversarial(
         ("neg_zero", -0.0),
         ("neg", -5.0),
     ]:
-        bad_cases.append((f"q_{tag}", _make_valid_synthetic_input(p0_q=[bad_val, 25.0, 11.0, 18.0, 30.0])))
-        bad_cases.append((f"alw_{tag}", _make_valid_synthetic_input(p0_alw=[bad_val, 15000.0, 22000.0, 14000.0, 8000.0])))
-        bad_cases.append((f"sub_{tag}", _make_valid_synthetic_input(p0_sub=[bad_val, 60000.0, 95000.0, 52000.0, 31000.0])))
+        bad_cases.append((f"p0_q_{tag}", _make_valid_synthetic_input(p0_q=[bad_val, 25.0, 11.0, 18.0, 30.0])))
+        bad_cases.append((f"p0_alw_{tag}", _make_valid_synthetic_input(p0_alw=[bad_val, 15000.0, 22000.0, 14000.0, 8000.0])))
+        bad_cases.append((f"p0_sub_{tag}", _make_valid_synthetic_input(p0_sub=[bad_val, 60000.0, 95000.0, 52000.0, 31000.0])))
+        bad_cases.append((f"p1_q_{tag}", _make_valid_synthetic_input(p1_q=[bad_val, 20.0, 11.0, 14.0, 13.0, 22.0, 17.0, 19.0])))
+        bad_cases.append((f"p1_alw_{tag}", _make_valid_synthetic_input(p1_alw=[bad_val, 16000.0, 8500.0, 21000.0, 12000.0, 15500.0, 9800.0, 13000.0])))
+        bad_cases.append((f"p1_sub_{tag}", _make_valid_synthetic_input(p1_sub=[bad_val, 65000.0, 35000.0, 92000.0, 50000.0, 62000.0, 41000.0, 55000.0])))
     for tag, bad_val in [("nan", float("nan")), ("pos_inf", float("inf")), ("neg_inf", float("-inf")), ("neg", -1.0)]:
-        bad_cases.append((f"med_{tag}", _make_valid_synthetic_input(p0_med=[bad_val, 12500.0, 19000.0, 11800.0, 0.0])))
+        bad_cases.append((f"p0_med_{tag}", _make_valid_synthetic_input(p0_med=[bad_val, 12500.0, 19000.0, 11800.0, 0.0])))
+        bad_cases.append((f"p1_med_{tag}", _make_valid_synthetic_input(p1_med=[bad_val, 13500.0, 7000.0, 18000.0, 10200.0, 13000.0, 8200.0, 11000.0])))
 
     for tag, payload in bad_cases:
         p = tmp_path / f"bad_{tag}.bin"
@@ -343,7 +369,19 @@ def test_deterministic_exit_codes_adversarial(
         rc = subprocess.run([str(bin_path), str(p), str(dummy_out)], capture_output=True).returncode
         assert rc == EXIT_BAD_INPUT, f"{name} case {tag}: expected rc={EXIT_BAD_INPUT}, got {rc}"
 
-    # EXIT_NUMERICAL_DEGENERACY (11): underflow to 0 and overflow to +Inf
+    # EXIT_OUT_WRITE_ERROR (5): enforce RLIMIT_FSIZE=16 with SIGXFSZ ignored so write() fails cleanly with EFBIG
+    def _limit_fsize() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+
+    rc_w = subprocess.run(
+        [str(bin_path), str(valid_in), str(tmp_path / f"fsize_{name}.bin")],
+        preexec_fn=_limit_fsize,
+        capture_output=True,
+    ).returncode
+    assert rc_w == EXIT_OUT_WRITE_ERROR, f"{name} write-limit test expected rc={EXIT_OUT_WRITE_ERROR}, got {rc_w}"
+
+    # EXIT_NUMERICAL_DEGENERACY (11): provider underflow/overflow + national/service/Bennet aggregate overflow
     for tag, qv, pv in [("underflow_zero_denom", 1e-200, 1e-200), ("overflow_inf", 1e200, 1e200)]:
         blob_d = _make_valid_synthetic_input(
             p0_off=[0, 1], p0_grp=[0], p0_svc=[0], p0_q=[qv], p0_alw=[pv], p0_sub=[4000.0], p0_med=[0.0],
@@ -354,3 +392,66 @@ def test_deterministic_exit_codes_adversarial(
         p.write_bytes(blob_d)
         rc = subprocess.run([str(bin_path), str(p), str(dummy_out)], capture_output=True).returncode
         assert rc == EXIT_NUMERICAL_DEGENERACY, f"{name} case {tag}: expected rc={EXIT_NUMERICAL_DEGENERACY}, got {rc}"
+
+    # Regression test (Astra audit #2): 5 providers with q=11 and submitted charges 4e306 ->
+    # per-provider 4.4e307 is finite, but national tot_sub = 2.2e308 overflows to +Inf -> MUST exit 11!
+    agg_sub_ovf = _make_valid_synthetic_input(
+        p0_off=[0, 1, 2, 3, 4, 5],
+        p0_grp=[0, 0, 0, 0, 0],
+        p0_svc=[0, 0, 0, 0, 0],
+        p0_q=[11.0] * 5,
+        p0_alw=[1000.0] * 5,
+        p0_sub=[4e306] * 5,
+        p0_med=[800.0] * 5,
+        p1_off=[0, 1],
+        p1_grp=[0],
+        p1_svc=[0],
+        p1_q=[11.0],
+        p1_alw=[1000.0],
+        p1_sub=[4000.0],
+        p1_med=[800.0],
+        n_services=1,
+        n_groups=1,
+    )
+    p_sub_ovf = tmp_path / f"degen_nat_sub_ovf_{name}.bin"
+    p_sub_ovf.write_bytes(agg_sub_ovf)
+    rc_sub = subprocess.run([str(bin_path), str(p_sub_ovf), str(dummy_out)], capture_output=True).returncode
+    assert rc_sub == EXIT_NUMERICAL_DEGENERACY, f"{name} national sub overflow expected 11, got {rc_sub}"
+
+    # Aggregate service/group allowed-spend overflow across 5 providers (each 4.4e307 finite -> svc_C = +Inf -> exit 11)
+    agg_alw_ovf = _make_valid_synthetic_input(
+        p0_off=[0, 1, 2, 3, 4, 5],
+        p0_grp=[0, 0, 0, 0, 0],
+        p0_svc=[0, 0, 0, 0, 0],
+        p0_q=[11.0] * 5,
+        p0_alw=[4e306] * 5,
+        p0_sub=[4e306] * 5,
+        p0_med=[1000.0] * 5,
+        p1_off=[0, 1],
+        p1_grp=[0],
+        p1_svc=[0],
+        p1_q=[11.0],
+        p1_alw=[1000.0],
+        p1_sub=[4000.0],
+        p1_med=[800.0],
+        n_services=1,
+        n_groups=1,
+    )
+    p_alw_ovf = tmp_path / f"degen_svc_alw_ovf_{name}.bin"
+    p_alw_ovf.write_bytes(agg_alw_ovf)
+    rc_alw = subprocess.run([str(bin_path), str(p_alw_ovf), str(dummy_out)], capture_output=True).returncode
+    assert rc_alw == EXIT_NUMERICAL_DEGENERACY, f"{name} service alw overflow expected 11, got {rc_alw}"
+
+
+def test_alloc_failure_exit_6(tmp_path: pathlib.Path) -> None:
+    """Directly exercise emit_mmap_anon's XNU ENOMEM carry-set path -> deterministic exit code 6."""
+    asm = Arm64Asm()
+    asm.label("_start")
+    asm.mov_imm64(1, 1 << 62)  # unmappable size -> XNU SYS_mmap returns ENOMEM (carry set)
+    emit_mmap_anon(asm, 1, 0, err_code=EXIT_ALLOC_ERROR)
+    emit_exit(asm, 0)
+    machine_bytes, code_len = asm.assemble()
+    probe_bin = tmp_path / "mmap_err6_probe"
+    emit_macho_arm64(machine_bytes, code_len, probe_bin, identifier="mmap_err6_probe")
+    rc = subprocess.run([str(probe_bin)], capture_output=True).returncode
+    assert rc == EXIT_ALLOC_ERROR, f"emit_mmap_anon ENOMEM probe expected rc={EXIT_ALLOC_ERROR}, got {rc}"

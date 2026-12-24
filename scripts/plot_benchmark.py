@@ -33,7 +33,11 @@ CORAL = "#FB7185"
 VIOLET = "#A78BFA"
 
 
-def _shorten_drg(code: str, desc: str, limit: int = 24) -> str:
+def _fmt_signed_b(val: float) -> str:
+    return f"+${val:.2f}B" if val >= 0 else f"-${abs(val):.2f}B"
+
+
+def _shorten_drg(code: str, desc: str, limit: int = 24, recoded_codes: set[str] | None = None) -> str:
     clean = (
         desc.replace("PERCUTANEOUS CARDIOVASCULAR PROCEDURES", "Percut. Cardiovasc.")
         .replace("SEPTICEMIA OR SEVERE SEPSIS", "Sepsis / Severe Sepsis")
@@ -50,7 +54,8 @@ def _shorten_drg(code: str, desc: str, limit: int = 24) -> str:
         clean = clean.title().replace("Mcc", "MCC").replace("Cc", "CC")
     if len(clean) > limit:
         clean = clean[: limit - 1].rstrip() + "…"
-    return f"DRG {code} · {clean}"
+    mark = "†" if recoded_codes and code in recoded_codes else ""
+    return f"DRG {code}{mark} · {clean}"
 
 
 def build_benchmark_chart(b: dict) -> None:
@@ -103,36 +108,41 @@ def build_benchmark_chart(b: dict) -> None:
     # ---------------- Panel A: Compute Latency & Throughput ----------------
     ax = axes[0, 0]
     labels = [
-        f"NEON-C (-O3, {b['baselines_meta']['neon_c']['neon_2d_opcode_count']} .2d)",
-        "Scalar-C (-O3 no-vec)",
-        f"Raw ARM64+NEON ({bi['total_bytes']/1024:.1f} KB)",
+        f"NEON-C (-O3 -mcpu=native, {b['baselines_meta']['neon_c']['neon_2d_opcode_count']} .2d)",
+        f"Raw ARM64+NEON ({bi['total_bytes']/1000:.1f} KB, {bi['neon_2d_opcode_count']} .2d)",
+        "Scalar-C (-O3 -mcpu=native no-vec)",
         "Python Oracle (NumPy/Pandas)",
     ]
     meds = [
         tm["neon_c"]["median_ms"],
-        tm["scalar_c"]["median_ms"],
         tm["arm64"]["median_ms"],
+        tm["scalar_c"]["median_ms"],
         tm["python_oracle"]["median_ms"],
     ]
     thr = [
         tm["neon_c"]["throughput_mrows_per_sec"],
-        tm["scalar_c"]["throughput_mrows_per_sec"],
         tm["arm64"]["throughput_mrows_per_sec"],
+        tm["scalar_c"]["throughput_mrows_per_sec"],
         tm["python_oracle"]["throughput_mrows_per_sec"],
     ]
-    colors = [EMERALD, AMBER, CYAN, CORAL]
+    colors = [EMERALD, CYAN, AMBER, CORAL]
     y_pos = np.arange(len(labels))
     bars = ax.barh(y_pos, meds, color=colors, height=0.55, edgecolor="none", alpha=0.92)
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(labels, fontsize=9.0, color=TEXT)
+    ax.set_yticklabels(labels, fontsize=8.8, color=TEXT)
     ax.invert_yaxis()
     ax.set_xscale("log")
-    ax.set_xlim(0.5, max(meds) * 8.0)
-    ax.set_xticks([0.5, 1, 2, 5, 10, 20, 50])
-    ax.set_xticklabels(["0.5", "1", "2", "5", "10", "20", "50"])
+    ax.set_xlim(0.45, max(meds) * 9.0)
+    ax.set_xticks([0.5, 1, 2, 5, 10, 20])
+    ax.set_xticklabels(["0.5", "1", "2", "5", "10", "20"])
     ax.xaxis.set_minor_formatter(plt.NullFormatter())
     ax.set_xlabel("Median Compute-Only Latency (ms, log scale; lower is faster)", fontsize=9.1)
-    ax.set_title("A. Compute Latency & Throughput (292,306 CMS Rows)", fontsize=11.0, fontweight="bold", pad=10)
+    ax.set_title(
+        f"A. Matched Compute Latency ({wl['n_rows_total']:,} CMS Rows; Identical Pre-Touch)",
+        fontsize=10.6,
+        fontweight="bold",
+        pad=10,
+    )
     ax.grid(axis="x", color=GRID, linestyle="--", alpha=0.7)
     ax.set_axisbelow(True)
     for bar, m, t in zip(bars, meds, thr):
@@ -154,12 +164,14 @@ def build_benchmark_chart(b: dict) -> None:
     v_eff = nat["bennet_volume_effect"] / 1e9
     ee_eff = nat["bennet_entry_exit_effect"] / 1e9
     net_dc = nat["delta_total_allowed"] / 1e9
+    cw_pci = emp["bennet_crosswalk_adjusted"]["pci_fy2024_crosswalk"]
+    cw_both = emp["bennet_crosswalk_adjusted"]["pci_and_spinal_fy2025_crosswalk"]
 
     wf_labels = [
-        "Price Effect\n(504 DRGs)",
-        "Volume Effect\n(504 DRGs)",
-        "DRG Entry/Exit\n(36 In / 30 Out)",
-        "Net Δ Spend\n(2023 → 2024)",
+        "Raw Price\n(504 DRGs)",
+        "Raw Volume†\n(504 DRGs)",
+        "DRG Churn†\n(36 In / 30 Out)",
+        "Net Δ Spend\n(CY23 → CY24)",
     ]
     wf_vals = [p_eff, v_eff, ee_eff, net_dc]
     wf_bottoms = [0.0, p_eff, p_eff + v_eff, 0.0]
@@ -174,7 +186,7 @@ def build_benchmark_chart(b: dict) -> None:
         ax.text(
             x_wf[i],
             end_y + dy,
-            f"${wf_vals[i]:+.2f}B",
+            _fmt_signed_b(wf_vals[i]),
             ha="center",
             va=va,
             fontsize=9.2,
@@ -184,12 +196,16 @@ def build_benchmark_chart(b: dict) -> None:
         )
     ax.axhline(0.0, color=MUTED, linewidth=0.9)
     ax.set_xticks(x_wf)
-    ax.set_xticklabels(wf_labels, fontsize=8.5, color=TEXT)
+    ax.set_xticklabels(wf_labels, fontsize=8.4, color=TEXT)
     ax.set_ylabel("Change in Total Allowed Payments ($ Billions)", fontsize=9.1)
-    ax.set_ylim(-0.5, 5.15)
+    ax.set_ylim(-0.5, 5.55)
     ax.set_title(
-        f"B. Exact Bennet Midpoint Decomposition (Resid. {b['parity']['bennet_service_identity_max_rel_err']:.1e})",
-        fontsize=10.8,
+        (
+            f"B. Exact Bennet Decomposition "
+            f"(Nat. {b['parity']['bennet_national_identity_rel_err']:.2e}; "
+            f"DRG Max {b['parity']['bennet_service_identity_max_rel_err']:.2e})"
+        ),
+        fontsize=10.2,
         fontweight="bold",
         pad=10,
     )
@@ -197,27 +213,29 @@ def build_benchmark_chart(b: dict) -> None:
     ax.set_axisbelow(True)
     ax.text(
         0.50,
-        0.95,
+        0.96,
         (
-            f"Continuing 504 DRGs: Price = {nat['bennet_price_share_of_continuing_pct']:.1f}% | "
-            f"Volume = {nat['bennet_volume_share_of_continuing_pct']:.1f}%\n"
-            f"Allowed/Charge: {nat['allowed_to_charge_2023']*100:.2f}% → {nat['allowed_to_charge_2024']*100:.2f}% "
-            f"(Discharges: {nat['discharges_2023']/1e6:.2f}M → {nat['discharges_2024']/1e6:.2f}M)"
+            f"†Crosswalked (PCI 246/247→321/322): Price {_fmt_signed_b(cw_pci['price_effect']/1e9)} | "
+            f"Vol {_fmt_signed_b(cw_pci['volume_effect']/1e9)} | Churn {_fmt_signed_b(cw_pci['entry_exit_effect']/1e9)}\n"
+            f"†Crosswalked (PCI + FY25 Spinal Fusion): Price {_fmt_signed_b(cw_both['price_effect']/1e9)} | "
+            f"Vol {_fmt_signed_b(cw_both['volume_effect']/1e9)} | Churn {_fmt_signed_b(cw_both['entry_exit_effect']/1e9)}\n"
+            f"Price drives >100% of net growth once CMS DRG recoding is pooled"
         ),
         transform=ax.transAxes,
-        fontsize=8.2,
-        color=MUTED,
+        fontsize=7.8,
+        color=AMBER,
         ha="center",
         va="top",
         parse_math=False,
-        bbox={"boxstyle": "round,pad=0.35", "facecolor": BG, "edgecolor": GRID, "alpha": 0.92},
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": BG, "edgecolor": GRID, "alpha": 0.94},
     )
 
     # ---------------- Panel C: Top 8 Continuing MS-DRGs (Price vs Volume) ----------------
     ax = axes[1, 0]
     top8 = emp["top_drgs_by_abs_dc"][:8]
     y8 = np.arange(len(top8))
-    d_labels = [_shorten_drg(d["drg_cd"], d["drg_desc"], 24) for d in top8]
+    recoded = {"321", "322", "453", "454", "455", "459", "460"}
+    d_labels = [_shorten_drg(d["drg_cd"], d["drg_desc"], 23, recoded) for d in top8]
     pe8 = np.array([d["price_eff"] / 1e6 for d in top8])
     ve8 = np.array([d["vol_eff"] / 1e6 for d in top8])
 
@@ -228,8 +246,8 @@ def build_benchmark_chart(b: dict) -> None:
     ax.set_yticks(y8)
     ax.set_yticklabels(d_labels, fontsize=8.4, color=TEXT)
     ax.invert_yaxis()
-    ax.set_xlabel("2023 → 2024 Component Effect ($ Millions)", fontsize=9.1)
-    ax.set_title("C. Top 8 Continuing MS-DRGs by |Δ Spending| (Price vs Volume)", fontsize=10.8, fontweight="bold", pad=10)
+    ax.set_xlabel("CY23 → CY24 Raw DRG Component ($M; †FY24/FY25 recoded DRGs)", fontsize=8.8)
+    ax.set_title("C. Top 8 Continuing MS-DRGs by |Δ Spending| (Raw Uncrosswalked)", fontsize=10.5, fontweight="bold", pad=10)
     ax.grid(axis="x", color=GRID, linestyle="--", alpha=0.7)
     ax.set_axisbelow(True)
     ax.legend(loc="lower right", frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.4)
@@ -286,7 +304,12 @@ def build_benchmark_chart(b: dict) -> None:
     ax.set_ylim(12.0, 99.0)
     ax.set_xlabel("State Mean DRG-Standardized Intensity Ratio (C / C_std)", fontsize=9.1)
     ax.set_ylabel("State Mean Allowed-to-Charge Ratio (%)", fontsize=9.1)
-    ax.set_title("D. 51-Jurisdiction Hospital Benchmarking (2024; Size = State Spend)", fontsize=10.8, fontweight="bold", pad=10)
+    ax.set_title(
+        "D. 51 State Peer Groups (2024; Size = State Spend; MD = IPPS-Exempt)",
+        fontsize=10.4,
+        fontweight="bold",
+        pad=10,
+    )
     ax.grid(color=GRID, linestyle="--", alpha=0.6)
     ax.set_axisbelow(True)
     ax.legend(loc="upper left", frameon=True, facecolor=BG, edgecolor=GRID, fontsize=8.2)

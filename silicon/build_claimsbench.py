@@ -31,7 +31,8 @@ from silicon.protocol import (  # noqa: E402
     OUT_MAGIC_VER,
 )
 from silicon.runtime_helpers import (  # noqa: E402
-    emit_check_not_same_file_subroutine,
+    SYS_CLOSE,
+    emit_check_not_same_path_subroutine,
     emit_exit,
     emit_mmap_anon,
     emit_open_lseek_mmap_ro_subroutine,
@@ -62,6 +63,8 @@ CTX_SC_SORT = 0x080
 CTX_SC_GOFF = 0x088
 CTX_SC_GCUR = 0x090
 CTX_SC_GMEM = 0x098
+CTX_IN_FD = 0x3F0
+CTX_N_OUT_F64 = 0x3F8
 
 # Period 0 input pointers (7 * 8 B)
 CTX_P0_IN_OFF = 0x0A0
@@ -364,11 +367,58 @@ def _emit_validate_period_subroutine(asm: Arm64Asm) -> None:
     asm.ret()
 
 
+def _emit_check_all_finite_subroutine(asm: Arm64Asm) -> None:
+    """Verify every FP64 word in [x0, x0 + 8*x1) has IEEE-754 exponent != 0x7FF (not NaN/Inf).
+
+    Input:  x0 = double *ptr, x1 = uint64 count
+    Exits with EXIT_NUMERICAL_DEGENERACY (11) if ANY value is NaN or +/-Inf.
+    Preserves x19-x28, FP, LR. Clobbers x0-x9.
+    """
+    asm.label("_check_all_finite")
+    asm.movz(9, 0x7FF0, shift=48)  # x9 = 0x7FF0_0000_0000_0000 (11-bit exponent mask)
+    asm.subs_imm(1, 1, 4)
+    asm.b_cond("cc", "_caf_tail4")
+    asm.label("_caf_loop4")
+    asm.ldp_post(2, 3, 0, 16)
+    asm.ldp_post(4, 5, 0, 16)
+    asm.and_reg(6, 2, 9)
+    asm.and_reg(7, 3, 9)
+    asm.cmp(6, 9)
+    asm.b_cond("eq", "_caf_bad")
+    asm.cmp(7, 9)
+    asm.b_cond("eq", "_caf_bad")
+    asm.and_reg(6, 4, 9)
+    asm.and_reg(7, 5, 9)
+    asm.cmp(6, 9)
+    asm.b_cond("eq", "_caf_bad")
+    asm.cmp(7, 9)
+    asm.b_cond("eq", "_caf_bad")
+    asm.subs_imm(1, 1, 4)
+    asm.b_cond("hs", "_caf_loop4")
+
+    asm.label("_caf_tail4")
+    asm.add_imm(1, 1, 4)
+    asm.label("_caf_tail1")
+    asm.cbz(1, "_caf_ok")
+    asm.ldr_post(2, 0, 8)
+    asm.and_reg(6, 2, 9)
+    asm.cmp(6, 9)
+    asm.b_cond("eq", "_caf_bad")
+    asm.sub_imm(1, 1, 1)
+    asm.b("_caf_tail1")
+
+    asm.label("_caf_bad")
+    emit_exit(asm, EXIT_NUMERICAL_DEGENERACY)
+
+    asm.label("_caf_ok")
+    asm.ret()
+
+
 def _emit_heapsort_f64_subroutine(asm: Arm64Asm) -> None:
-    """Iterative in-place O(n log n) ascending Heapsort on FP64 array (zero recursion).
+    """Iterative in-place O(n log n) ascending Heapsort on FP64 array (hold-val sift-down).
 
     Input:  x0 = double *a, x1 = uint64 n
-    Preserves x19-x28, FP, LR. Clobbers x2-x12, d0-d3.
+    Preserves x19-x28, FP, LR. Clobbers x2-x7, d0-d3.
     """
     asm.label("_heapsort_f64")
     asm.cmp_imm(1, 2)
@@ -381,42 +431,43 @@ def _emit_heapsort_f64_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("ls", "_hs_done")
     asm.cbz(2, "_hs_extract")
     asm.sub_imm(2, 2, 1)  # start--
-    asm.b("_hs_sift_init")
+    asm.ldr_d_reg_lsl3(0, 0, 2)  # d0 = val = a[start]
+    asm.mov(4, 2)                # x4 = root = start
+    asm.b("_hs_sift")
 
     asm.label("_hs_extract")
-    asm.sub_imm(3, 3, 1)  # end--
-    asm.ldr_d(0, 0, 0)    # d0 = a[0]
-    asm.ldr_d_reg_lsl3(1, 0, 3)  # d1 = a[end]
-    asm.str_d(1, 0, 0)
-    asm.str_d_reg_lsl3(0, 0, 3)
+    asm.sub_imm(3, 3, 1)         # end--
+    asm.ldr_d_reg_lsl3(0, 0, 3)  # d0 = val = a[end]
+    asm.ldr_d(3, 0, 0)           # d3 = a[0] (current max)
+    asm.str_d_reg_lsl3(3, 0, 3)  # a[end] = a[0]
+    asm.movz(4, 0)               # x4 = root = 0
 
-    asm.label("_hs_sift_init")
-    asm.mov(4, 2)  # x4 = root = start
     asm.label("_hs_sift")
     asm.lsl_imm(5, 4, 1)
-    asm.add_imm(5, 5, 1)  # x5 = child = 2*root + 1
+    asm.add_imm(5, 5, 1)         # x5 = child = 2*root + 1
     asm.cmp(5, 3)
-    asm.b_cond("hs", "_hs_outer")
+    asm.b_cond("hs", "_hs_sift_place")
 
-    # Check if child + 1 < end and a[child] < a[child + 1]
     asm.ldr_d_reg_lsl3(1, 0, 5)  # d1 = a[child]
     asm.add_imm(6, 5, 1)
     asm.cmp(6, 3)
-    asm.b_cond("hs", "_hs_cmp_root")
+    asm.b_cond("hs", "_hs_cmp_val")
     asm.ldr_d_reg_lsl3(2, 0, 6)  # d2 = a[child+1]
     asm.fcmp_d(1, 2)
-    asm.b_cond("ge", "_hs_cmp_root")  # ordered >= -> keep left child
+    asm.b_cond("ge", "_hs_cmp_val")
     asm.mov(5, 6)
     asm.fmov_d(1, 2)
 
-    asm.label("_hs_cmp_root")
-    asm.ldr_d_reg_lsl3(0, 0, 4)  # d0 = a[root]
-    asm.fcmp_d(0, 1)
-    asm.b_cond("ge", "_hs_outer")  # a[root] >= a[child] -> heap property restored
-    asm.str_d_reg_lsl3(1, 0, 4)
-    asm.str_d_reg_lsl3(0, 0, 5)
-    asm.mov(4, 5)
+    asm.label("_hs_cmp_val")
+    asm.fcmp_d(0, 1)             # compare val vs a[child]
+    asm.b_cond("ge", "_hs_sift_place")
+    asm.str_d_reg_lsl3(1, 0, 4)  # a[root] = a[child]
+    asm.mov(4, 5)                # root = child
     asm.b("_hs_sift")
+
+    asm.label("_hs_sift_place")
+    asm.str_d_reg_lsl3(0, 0, 4)  # a[root] = val (single write on landing)
+    asm.b("_hs_outer")
 
     asm.label("_hs_done")
     asm.ret()
@@ -461,16 +512,23 @@ def _emit_linear_pct_subroutine(asm: Arm64Asm) -> None:
     asm.ret()
 
 
-def _emit_zero_u64_loop(asm: Arm64Asm, ptr_reg: int, count_reg: int, idx_reg: int, lbl: str) -> None:
-    """Zero `count_reg` 64-bit words starting at `ptr_reg`."""
-    asm.movz(idx_reg, 0)
-    asm.label(lbl)
-    asm.cmp(idx_reg, count_reg)
-    asm.b_cond("hs", f"{lbl}_done")
-    asm.movz(15, 0)
-    asm.str_reg_lsl3(15, ptr_reg, idx_reg)
-    asm.add_imm(idx_reg, idx_reg, 1)
-    asm.b(lbl)
+def _emit_zero_u64_loop(asm: Arm64Asm, ptr_reg: int, count_reg: int, rem_reg: int, lbl: str) -> None:
+    """Zero `count_reg` 64-bit words starting at `ptr_reg` using 32-byte NEON stores + 8-byte tail."""
+    asm.eor_v16b(0, 0, 0)
+    asm.mov(rem_reg, count_reg)
+    asm.subs_imm(rem_reg, rem_reg, 4)
+    asm.b_cond("cc", f"{lbl}_t4")
+    asm.label(f"{lbl}_v4")
+    asm.stp_q_post(0, 0, ptr_reg, 32)
+    asm.subs_imm(rem_reg, rem_reg, 4)
+    asm.b_cond("hs", f"{lbl}_v4")
+    asm.label(f"{lbl}_t4")
+    asm.add_imm(rem_reg, rem_reg, 4)
+    asm.label(f"{lbl}_t1")
+    asm.cbz(rem_reg, f"{lbl}_done")
+    asm.str_d_post(0, ptr_reg, 8)
+    asm.sub_imm(rem_reg, rem_reg, 1)
+    asm.b(f"{lbl}_t1")
     asm.label(f"{lbl}_done")
 
 
@@ -492,11 +550,10 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(21, CTX_REG, CTX_N_SERVICES)    # x21 = n_services
     asm.ldr(22, CTX_REG, CTX_N_GROUPS)      # x22 = n_groups
 
-    # Zero svc_Q, svc_C, grp_Q, grp_C, sc_grp_offsets[0..n_groups]
-    asm.ldr(0, CTX_REG, CTX_CUR_SVC_Q)
-    _emit_zero_u64_loop(asm, 0, 21, 1, "_cp_z_sq")
-    asm.ldr(0, CTX_REG, CTX_CUR_SVC_C)
-    _emit_zero_u64_loop(asm, 0, 21, 1, "_cp_z_sc")
+    # Zero svc_QC (interleaved 2*n_services f64s), grp_Q, grp_C, sc_grp_offsets[0..n_groups]
+    asm.ldr(0, CTX_REG, CTX_SC_PBAR)  # reused as L1D-hot interleaved svc_QC[k] = {Q, C}
+    asm.lsl_imm(2, 21, 1)             # 2 * n_services u64s
+    _emit_zero_u64_loop(asm, 0, 2, 1, "_cp_z_sqc")
     asm.ldr(0, CTX_REG, CTX_CUR_GRP_Q)
     _emit_zero_u64_loop(asm, 0, 22, 1, "_cp_z_gq")
     asm.ldr(0, CTX_REG, CTX_CUR_GRP_C)
@@ -514,77 +571,120 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.b("_cp_z_goff")
     asm.label("_cp_z_goff_done")
 
-    # ---------------- Pass 1A: 4-wide NEON FP64 row_c_alw[i] = q[i] * p_alw[i] ----------------
-    asm.ldr(0, CTX_REG, CTX_CUR_IN_Q)
-    asm.ldr(1, CTX_REG, CTX_CUR_IN_ALW)
-    asm.ldr(2, CTX_REG, CTX_SC_CALW)
-    asm.mov(3, 19)  # rem = n_rows
-
-    asm.label("_cp_p1a_vec4")
-    asm.cmp_imm(3, 4)
-    asm.b_cond("cc", "_cp_p1a_tail")
-    asm.ldp_q_post(0, 1, 0, 32)
-    asm.ldp_q_post(2, 3, 1, 32)
-    asm.fmul_2d(4, 0, 2)
-    asm.fmul_2d(5, 1, 3)
-    asm.stp_q_post(4, 5, 2, 32)
-    asm.sub_imm(3, 3, 4)
-    asm.b("_cp_p1a_vec4")
-
-    asm.label("_cp_p1a_tail")
-    asm.cbz(3, "_cp_p1a_done")
-    asm.ldr_d_post(0, 0, 8)
-    asm.ldr_d_post(1, 1, 8)
-    asm.fmul_d(2, 0, 1)
-    asm.str_d_post(2, 2, 8)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_cp_p1a_tail")
-    asm.label("_cp_p1a_done")
-
-    # ---------------- Pass 1B: Service Totals & NEON .2d Benchmark Prices ----------------
+    # ---------------- Fused Pass 1A+1B: 4-wide NEON row_c_alw + NEON .2d Interleaved svc_QC Scatter ----------------
     asm.ldr(0, CTX_REG, CTX_CUR_IN_SVC)
     asm.ldr(1, CTX_REG, CTX_CUR_IN_Q)
-    asm.ldr(2, CTX_REG, CTX_SC_CALW)
-    asm.ldr(3, CTX_REG, CTX_CUR_SVC_Q)
-    asm.ldr(4, CTX_REG, CTX_CUR_SVC_C)
-    asm.mov(5, 19)
-    asm.label("_cp_p1b_acc")
-    asm.cbz(5, "_cp_p1b_acc_done")
-    asm.ldr_w_post(6, 0, 4)
-    asm.ldr_d_post(0, 1, 8)
-    asm.ldr_d_post(1, 2, 8)
-    asm.ldr_d_reg_lsl3(2, 3, 6)
-    asm.ldr_d_reg_lsl3(3, 4, 6)
-    asm.fadd_d(2, 2, 0)
-    asm.fadd_d(3, 3, 1)
-    asm.str_d_reg_lsl3(2, 3, 6)
-    asm.str_d_reg_lsl3(3, 4, 6)
-    asm.sub_imm(5, 5, 1)
-    asm.b("_cp_p1b_acc")
-    asm.label("_cp_p1b_acc_done")
+    asm.ldr(2, CTX_REG, CTX_CUR_IN_ALW)
+    asm.ldr(3, CTX_REG, CTX_SC_CALW)
+    asm.ldr(4, CTX_REG, CTX_SC_PBAR)  # x4 = interleaved svc_QC[k] = {Q, C} (16 B/entry, L1D-hot)
+    asm.mov(6, 19)  # rem = n_rows
 
-    # NEON .2d branchless svc_p[k] = (svc_Q[k] > 0) ? svc_C[k] / svc_Q[k] : 0.0
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("cc", "_cp_p1ab_t4")
+    asm.label("_cp_p1ab_vec4")
+    asm.ldp_q_post(0, 1, 1, 32)       # v0=(q0,q1), v1=(q2,q3)
+    asm.ldp_q_post(2, 3, 2, 32)       # v2=(a0,a1), v3=(a2,a3)
+    asm.ldr_w(7, 0, 0)
+    asm.ldr_w(8, 0, 4)
+    asm.ldr_w(9, 0, 8)
+    asm.ldr_w(10, 0, 12)
+    asm.add_imm(0, 0, 16)
+    asm.fmul_2d(4, 0, 2)              # v4=(c0,c1)
+    asm.fmul_2d(5, 1, 3)              # v5=(c2,c3)
+    asm.stp_q_post(4, 5, 3, 32)
+    # Pack 4 (q_j, c_j) pairs for single-instruction NEON fadd.2d scatter-accumulate
+    asm.ext_v16b(6, 0, 0, 8)
+    asm.ext_v16b(7, 4, 4, 8)
+    asm.ins_d_from_d0(0, 1, 4)        # v0=(q0, c0)
+    asm.ins_d_from_d0(6, 1, 7)        # v6=(q1, c1)
+    asm.ext_v16b(8, 1, 1, 8)
+    asm.ext_v16b(9, 5, 5, 8)
+    asm.ins_d_from_d0(1, 1, 5)        # v1=(q2, c2)
+    asm.ins_d_from_d0(8, 1, 9)        # v8=(q3, c3)
+    for sid_r, qc_v in [(7, 0), (8, 6), (9, 1), (10, 8)]:
+        asm.add(11, 4, sid_r, shift_lsl=4)
+        asm.ldr_q(16, 11, 0)
+        asm.fadd_2d(16, 16, qc_v)
+        asm.str_q(16, 11, 0)
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("hs", "_cp_p1ab_vec4")
+
+    asm.label("_cp_p1ab_t4")
+    asm.add_imm(6, 6, 4)
+    asm.label("_cp_p1ab_tail")
+    asm.cbz(6, "_cp_p1ab_done")
+    asm.ldr_w_post(7, 0, 4)
+    asm.ldr_d_post(0, 1, 8)
+    asm.ldr_d_post(2, 2, 8)
+    asm.fmul_d(4, 0, 2)
+    asm.str_d_post(4, 3, 8)
+    asm.ins_d_from_d0(0, 1, 4)        # v0=(q, c)
+    asm.add(11, 4, 7, shift_lsl=4)
+    asm.ldr_q(16, 11, 0)
+    asm.fadd_2d(16, 16, 0)
+    asm.str_q(16, 11, 0)
+    asm.sub_imm(6, 6, 1)
+    asm.b("_cp_p1ab_tail")
+    asm.label("_cp_p1ab_done")
+
+    # De-interleave svc_QC[k] -> svc_Q[k], svc_C[k] (570 entries, ~0.5 us)
+    asm.ldr(0, CTX_REG, CTX_SC_PBAR)
+    asm.ldr(1, CTX_REG, CTX_CUR_SVC_Q)
+    asm.ldr(2, CTX_REG, CTX_CUR_SVC_C)
+    asm.mov(3, 21)
+    asm.label("_cp_deint_qc")
+    asm.cbz(3, "_cp_deint_qc_done")
+    asm.ldr_q_post(0, 0, 16)
+    asm.ext_v16b(1, 0, 0, 8)
+    asm.str_d_post(0, 1, 8)
+    asm.str_d_post(1, 2, 8)
+    asm.sub_imm(3, 3, 1)
+    asm.b("_cp_deint_qc")
+    asm.label("_cp_deint_qc_done")
+
+    # NEON .2d branchless svc_p[k] = (svc_Q[k] > 0) ? svc_C[k] / svc_Q[k] : 0.0 (4-wide + 2-wide + tail)
     asm.ldr(0, CTX_REG, CTX_CUR_SVC_Q)
     asm.ldr(1, CTX_REG, CTX_CUR_SVC_C)
     asm.ldr(2, CTX_REG, CTX_CUR_SVC_P)
     asm.mov(3, 21)
     asm.eor_v16b(16, 16, 16)       # v16 = (0.0, 0.0)
     asm.ldr_q_lit(17, "c_one_2d")  # v17 = (1.0, 1.0)
-    asm.label("_cp_p1b_div2")
-    asm.cmp_imm(3, 2)
-    asm.b_cond("cc", "_cp_p1b_div_tail")
-    asm.ldr_q_post(0, 0, 16)       # v0 = Q
-    asm.ldr_q_post(1, 1, 16)       # v1 = C
-    asm.fcmgt_2d(2, 0, 16)         # v2 = mask (Q > 0)
-    asm.orr_v16b(3, 2, 2)          # v3 = mask
-    asm.bsl_v16b(3, 0, 17)         # v3 = mask ? Q : 1.0
-    asm.fdiv_2d(4, 1, 3)           # v4 = C / safe_Q
-    asm.and_v16b(4, 4, 2)          # v4 = mask ? (C / Q) : 0.0
-    asm.str_q_post(4, 2, 16)
-    asm.sub_imm(3, 3, 2)
-    asm.b("_cp_p1b_div2")
+    asm.subs_imm(3, 3, 4)
+    asm.b_cond("cc", "_cp_p1b_div_t4")
+    asm.label("_cp_p1b_div4")
+    asm.ldp_q_post(0, 1, 0, 32)    # v0, v1 = Q
+    asm.ldp_q_post(2, 3, 1, 32)    # v2, v3 = C
+    asm.fcmgt_2d(4, 0, 16)         # mask0
+    asm.fcmgt_2d(5, 1, 16)         # mask1
+    asm.orr_v16b(6, 4, 4)
+    asm.orr_v16b(7, 5, 5)
+    asm.bsl_v16b(6, 0, 17)         # safe_Q0
+    asm.bsl_v16b(7, 1, 17)         # safe_Q1
+    asm.fdiv_2d(6, 2, 6)
+    asm.fdiv_2d(7, 3, 7)
+    asm.and_v16b(6, 6, 4)
+    asm.and_v16b(7, 7, 5)
+    asm.stp_q_post(6, 7, 2, 32)
+    asm.subs_imm(3, 3, 4)
+    asm.b_cond("hs", "_cp_p1b_div4")
 
-    asm.label("_cp_p1b_div_tail")
+    asm.label("_cp_p1b_div_t4")
+    asm.add_imm(3, 3, 4)
+    asm.subs_imm(3, 3, 2)
+    asm.b_cond("cc", "_cp_p1b_div_t2")
+    asm.ldr_q_post(0, 0, 16)
+    asm.ldr_q_post(1, 1, 16)
+    asm.fcmgt_2d(2, 0, 16)
+    asm.orr_v16b(3, 2, 2)
+    asm.bsl_v16b(3, 0, 17)
+    asm.fdiv_2d(4, 1, 3)
+    asm.and_v16b(4, 4, 2)
+    asm.str_q_post(4, 2, 16)
+    asm.b("_cp_p1b_div_t1_check")
+
+    asm.label("_cp_p1b_div_t2")
+    asm.add_imm(3, 3, 2)
+    asm.label("_cp_p1b_div_t1_check")
     asm.cbz(3, "_cp_p1b_div_done")
     asm.ldr_d_post(0, 0, 8)
     asm.ldr_d_post(1, 1, 8)
@@ -596,81 +696,66 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.fdiv_d(2, 1, 0)
     asm.label("_cp_p1b_div_st")
     asm.str_d_post(2, 2, 8)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_cp_p1b_div_tail")
     asm.label("_cp_p1b_div_done")
 
-    # Gather row_p_bar[i] = svc_p[svc_id[i]] (4-wide unrolled with paired FP64 stores)
-    asm.ldr(0, CTX_REG, CTX_CUR_IN_SVC)
-    asm.ldr(1, CTX_REG, CTX_CUR_SVC_P)
-    asm.ldr(2, CTX_REG, CTX_SC_PBAR)
-    asm.mov(3, 19)
-    asm.label("_cp_gather_pbar4")
-    asm.cmp_imm(3, 4)
-    asm.b_cond("cc", "_cp_gather_pbar")
-    asm.ldr_w(4, 0, 0)
-    asm.ldr_w(5, 0, 4)
-    asm.ldr_w(6, 0, 8)
-    asm.ldr_w(7, 0, 12)
-    asm.add_imm(0, 0, 16)
-    asm.ldr_d_reg_lsl3(0, 1, 4)
-    asm.ldr_d_reg_lsl3(1, 1, 5)
-    asm.ldr_d_reg_lsl3(2, 1, 6)
-    asm.ldr_d_reg_lsl3(3, 1, 7)
-    asm.stp_d_post(0, 1, 2, 16)
-    asm.stp_d_post(2, 3, 2, 16)
-    asm.sub_imm(3, 3, 4)
-    asm.b("_cp_gather_pbar4")
+    # ---------------- Pass 1C: Provider Segmented NEON .2d Reduction (Fused L1D svc_p Gather) & HHI ----------------
+    # Zero CTX loads inside the 5,851-provider loop; svc_p (4.5 KB) stays L1D-hot, eliminating row_p_bar!
+    asm.ldr(1, CTX_REG, CTX_CUR_IN_Q)
+    asm.ldr(2, CTX_REG, CTX_SC_CALW)
+    asm.ldr(3, CTX_REG, CTX_CUR_IN_SVC)
+    asm.ldr(4, CTX_REG, CTX_CUR_IN_SUB)
+    asm.ldr(5, CTX_REG, CTX_CUR_IN_MED)
 
-    asm.label("_cp_gather_pbar")
-    asm.cbz(3, "_cp_gather_done")
-    asm.ldr_w_post(4, 0, 4)
-    asm.ldr_d_reg_lsl3(0, 1, 4)
-    asm.str_d_post(0, 2, 8)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_cp_gather_pbar")
-    asm.label("_cp_gather_done")
+    asm.ldr(9, CTX_REG, CTX_CUR_PROV_Q)
+    asm.ldr(10, CTX_REG, CTX_CUR_PROV_C)
+    asm.ldr(11, CTX_REG, CTX_CUR_PROV_CSTD)
+    asm.ldr(12, CTX_REG, CTX_CUR_PROV_INT)
+    asm.ldr(13, CTX_REG, CTX_CUR_PROV_HHI)
+    asm.ldr(14, CTX_REG, CTX_CUR_PROV_ACR)
+    asm.ldr(15, CTX_REG, CTX_CUR_PROV_MCR)
 
-    # ---------------- Pass 1C: Provider Segmented NEON .2d Reduction & HHI ----------------
-    # x23 = p (0..n_prov-1), d29 = tot_C, d30 = tot_sub, d31 = tot_med
-    asm.eor_v16b(29, 29, 29)
-    asm.eor_v16b(30, 30, 30)
-    asm.eor_v16b(31, 31, 31)
-    asm.movz(23, 0)
+    asm.ldr(19, CTX_REG, CTX_CUR_IN_GRP)
+    # x20 = n_prov (decremented to 0)
+    asm.ldr(21, CTX_REG, CTX_CUR_IN_OFF)
+    asm.ldr(22, CTX_REG, CTX_CUR_GRP_Q)
+    asm.ldr(23, CTX_REG, CTX_CUR_GRP_C)
+    asm.ldr(24, CTX_REG, CTX_SC_GOFF)
+    asm.ldr(25, CTX_REG, CTX_CUR_SVC_P)
+
+    asm.ldr_d_lit(14, "c_one_f64")
+    asm.ldr_d_lit(15, "c_10000_f64")
+    asm.eor_v16b(29, 29, 29)  # d29 = tot_C
+    asm.eor_v16b(30, 30, 30)  # d30 = tot_sub
+    asm.eor_v16b(31, 31, 31)  # d31 = tot_med
 
     asm.label("_cp_prov_loop")
-    asm.cmp(23, 20)
-    asm.b_cond("hs", "_cp_prov_done")
-
-    asm.ldr(0, CTX_REG, CTX_CUR_IN_OFF)
-    asm.ldr_w_reg_lsl2(24, 0, 23)     # x24 = s
-    asm.add_imm(1, 23, 1)
-    asm.ldr_w_reg_lsl2(25, 0, 1)      # x25 = e
-    asm.sub(26, 25, 24)               # x26 = cnt = e - s
-    asm.lsl_imm(27, 24, 3)            # x27 = s * 8 byte offset
-
-    asm.ldr(1, CTX_REG, CTX_CUR_IN_Q)
-    asm.add(1, 1, 27)
-    asm.ldr(2, CTX_REG, CTX_SC_CALW)
-    asm.add(2, 2, 27)
-    asm.ldr(3, CTX_REG, CTX_SC_PBAR)
-    asm.add(3, 3, 27)
-    asm.ldr(4, CTX_REG, CTX_CUR_IN_SUB)
-    asm.add(4, 4, 27)
-    asm.ldr(5, CTX_REG, CTX_CUR_IN_MED)
-    asm.add(5, 5, 27)
-    asm.mov(6, 26)                    # x6 = rem
+    asm.ldr_w(6, 21, 0)       # s = prov_offsets[p]
+    asm.ldr_w(26, 21, 4)      # e = prov_offsets[p+1]
+    asm.add_imm(21, 21, 4)
+    asm.sub(26, 26, 6)        # x26 = cnt = e - s
+    asm.mov(27, 2)            # x27 = c_alw start for this provider (for HHI)
+    asm.mov(6, 26)            # x6 = rem
 
     # Zero 10 NEON accumulators v16..v25 (Q0, Q1, C0, C1, S0, S1, U0, U1, M0, M1)
     for vr in range(16, 26):
         asm.eor_v16b(vr, vr, vr)
 
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("cc", "_cp_p1c_vec4_exit")
     asm.label("_cp_p1c_vec4")
-    asm.cmp_imm(6, 4)
-    asm.b_cond("cc", "_cp_p1c_combine")
     asm.ldp_q_post(0, 1, 1, 32)       # q0, q1
     asm.ldp_q_post(2, 3, 2, 32)       # c_alw0, c_alw1
-    asm.ldp_q_post(4, 5, 3, 32)       # p_bar0, p_bar1
+    asm.ldr_w(7, 3, 0)
+    asm.ldr_w(8, 3, 4)
+    asm.ldr_d_reg_lsl3(4, 25, 7)
+    asm.ldr_d_reg_lsl3(8, 25, 8)
+    asm.ins_d_from_d0(4, 1, 8)        # v4 = (p_bar0, p_bar1)
+    asm.ldr_w(7, 3, 8)
+    asm.ldr_w(8, 3, 12)
+    asm.add_imm(3, 3, 16)
+    asm.ldr_d_reg_lsl3(5, 25, 7)
+    asm.ldr_d_reg_lsl3(8, 25, 8)
+    asm.ins_d_from_d0(5, 1, 8)        # v5 = (p_bar2, p_bar3)
     asm.ldp_q_post(6, 7, 4, 32)       # p_sub0, p_sub1
     asm.fadd_2d(16, 16, 0)
     asm.fadd_2d(17, 17, 1)
@@ -683,10 +768,11 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.ldp_q_post(2, 3, 5, 32)       # p_med0, p_med1
     asm.fmla_2d(24, 0, 2)
     asm.fmla_2d(25, 1, 3)
-    asm.sub_imm(6, 6, 4)
-    asm.b("_cp_p1c_vec4")
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("hs", "_cp_p1c_vec4")
 
-    asm.label("_cp_p1c_combine")
+    asm.label("_cp_p1c_vec4_exit")
+    asm.add_imm(6, 6, 4)
     asm.fadd_2d(16, 16, 17)
     asm.fadd_2d(18, 18, 19)
     asm.fadd_2d(20, 20, 21)
@@ -697,7 +783,12 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("cc", "_cp_p1c_horiz")
     asm.ldr_q_post(0, 1, 16)
     asm.ldr_q_post(2, 2, 16)
-    asm.ldr_q_post(4, 3, 16)
+    asm.ldr_w(7, 3, 0)
+    asm.ldr_w(8, 3, 4)
+    asm.add_imm(3, 3, 8)
+    asm.ldr_d_reg_lsl3(4, 25, 7)
+    asm.ldr_d_reg_lsl3(8, 25, 8)
+    asm.ins_d_from_d0(4, 1, 8)
     asm.ldr_q_post(6, 4, 16)
     asm.ldr_q_post(7, 5, 16)
     asm.fadd_2d(16, 16, 0)
@@ -717,7 +808,8 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.cbz(6, "_cp_p1c_check")
     asm.ldr_d_post(0, 1, 8)
     asm.ldr_d_post(2, 2, 8)
-    asm.ldr_d_post(4, 3, 8)
+    asm.ldr_w_post(7, 3, 4)
+    asm.ldr_d_reg_lsl3(4, 25, 7)
     asm.ldr_d_post(6, 4, 8)
     asm.ldr_d_post(7, 5, 8)
     asm.fadd_d(16, 16, 0)
@@ -733,33 +825,35 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     _emit_check_pos_finite_d(asm, 22, 7, 8, "_cp_num_degen")
     _emit_check_finite_d(asm, 24, 7, 8, "_cp_num_degen")
 
-    # HHI NEON .2d pass: inv_C = 1.0 / sC, HHI = 10000 * sum((row_c_alw[i] * inv_C)^2)
-    asm.ldr_d_lit(0, "c_one_f64")
-    asm.fdiv_d(0, 0, 18)     # d0 = inv_C
+    # Issue all 4 provider divisions together so they overlap out-of-order with the HHI loop
+    asm.fdiv_d(0, 14, 18)    # d0  = inv_C (d14 = 1.0)
+    asm.fdiv_d(17, 18, 20)   # d17 = inten = sC / sStd
+    asm.fdiv_d(19, 18, 22)   # d19 = acr   = sC / sSub
+    asm.fdiv_d(21, 24, 18)   # d21 = mcr   = sMed / sC
+
+    # HHI NEON .2d pass: HHI = 10000 * sum((row_c_alw[i] * inv_C)^2)
     asm.dup_2d_elem0(26, 0)  # v26 = (inv_C, inv_C)
     asm.eor_v16b(27, 27, 27)
     asm.eor_v16b(28, 28, 28)
+    asm.mov(6, 26)           # rem = cnt (x27 already points to c_alw start)
 
-    asm.ldr(2, CTX_REG, CTX_SC_CALW)
-    asm.add(2, 2, 27)        # p_calw = sc_calw + s*8
-    asm.mov(6, 26)           # rem = cnt
-
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("cc", "_cp_hhi_vec4_exit")
     asm.label("_cp_hhi_vec4")
-    asm.cmp_imm(6, 4)
-    asm.b_cond("cc", "_cp_hhi_combine")
-    asm.ldp_q_post(1, 2, 2, 32)
+    asm.ldp_q_post(1, 2, 27, 32)
     asm.fmul_2d(3, 1, 26)
     asm.fmul_2d(4, 2, 26)
     asm.fmla_2d(27, 3, 3)
     asm.fmla_2d(28, 4, 4)
-    asm.sub_imm(6, 6, 4)
-    asm.b("_cp_hhi_vec4")
+    asm.subs_imm(6, 6, 4)
+    asm.b_cond("hs", "_cp_hhi_vec4")
 
-    asm.label("_cp_hhi_combine")
+    asm.label("_cp_hhi_vec4_exit")
+    asm.add_imm(6, 6, 4)
     asm.fadd_2d(27, 27, 28)
     asm.cmp_imm(6, 2)
     asm.b_cond("cc", "_cp_hhi_horiz")
-    asm.ldr_q_post(1, 2, 16)
+    asm.ldr_q_post(1, 27, 16)
     asm.fmul_2d(3, 1, 26)
     asm.fmla_2d(27, 3, 3)
     asm.sub_imm(6, 6, 2)
@@ -767,35 +861,26 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.label("_cp_hhi_horiz")
     asm.faddp_d(27, 27)
     asm.cbz(6, "_cp_hhi_scale")
-    asm.ldr_d_post(1, 2, 8)
+    asm.ldr_d_post(1, 27, 8)
     asm.fmul_d(3, 1, 0)
     asm.fmadd_d(27, 3, 3, 27)
 
     asm.label("_cp_hhi_scale")
-    asm.ldr_d_lit(1, "c_10000_f64")
-    asm.fmul_d(27, 27, 1)    # d27 = HHI_p
+    asm.fmul_d(27, 27, 15)   # d27 = HHI_p (d15 = 10000.0)
 
-    # Ratios: inten = sC / sStd (d17), acr = sC / sSub (d19), mcr = sMed / sC (d21)
-    asm.fdiv_d(17, 18, 20)
-    asm.fdiv_d(19, 18, 22)
-    asm.fdiv_d(21, 24, 18)
     _emit_check_finite_d(asm, 17, 7, 8, "_cp_num_degen")
     _emit_check_finite_d(asm, 19, 7, 8, "_cp_num_degen")
     _emit_check_finite_d(asm, 21, 7, 8, "_cp_num_degen")
     _emit_check_finite_d(asm, 27, 7, 8, "_cp_num_degen")
 
-    # Store provider outputs at index x23
-    for ctx_off, d_reg in [
-        (CTX_CUR_PROV_Q, 16),
-        (CTX_CUR_PROV_C, 18),
-        (CTX_CUR_PROV_CSTD, 20),
-        (CTX_CUR_PROV_INT, 17),
-        (CTX_CUR_PROV_HHI, 27),
-        (CTX_CUR_PROV_ACR, 19),
-        (CTX_CUR_PROV_MCR, 21),
-    ]:
-        asm.ldr(7, CTX_REG, ctx_off)
-        asm.str_d_reg_lsl3(d_reg, 7, 23)
+    # Store provider outputs sequentially with zero CTX reloads
+    asm.str_d_post(16, 9, 8)
+    asm.str_d_post(18, 10, 8)
+    asm.str_d_post(20, 11, 8)
+    asm.str_d_post(17, 12, 8)
+    asm.str_d_post(27, 13, 8)
+    asm.str_d_post(19, 14, 8)
+    asm.str_d_post(21, 15, 8)
 
     # Accumulate national totals
     asm.fadd_d(29, 29, 18)
@@ -803,26 +888,23 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.fadd_d(31, 31, 24)
 
     # Accumulate peer-group totals & count
-    asm.ldr(7, CTX_REG, CTX_CUR_IN_GRP)
-    asm.ldr_w_reg_lsl2(8, 7, 23)  # x8 = g = prov_group[p]
-    asm.ldr(9, CTX_REG, CTX_CUR_GRP_Q)
-    asm.ldr_d_reg_lsl3(0, 9, 8)
+    asm.ldr_w_post(8, 19, 4)  # x8 = g = prov_group[p]
+    asm.ldr_d_reg_lsl3(0, 22, 8)
     asm.fadd_d(0, 0, 16)
-    asm.str_d_reg_lsl3(0, 9, 8)
+    asm.str_d_reg_lsl3(0, 22, 8)
 
-    asm.ldr(9, CTX_REG, CTX_CUR_GRP_C)
-    asm.ldr_d_reg_lsl3(0, 9, 8)
+    asm.ldr_d_reg_lsl3(0, 23, 8)
     asm.fadd_d(0, 0, 18)
-    asm.str_d_reg_lsl3(0, 9, 8)
+    asm.str_d_reg_lsl3(0, 23, 8)
 
-    asm.ldr(9, CTX_REG, CTX_SC_GOFF)
-    asm.add_imm(10, 8, 1)
-    asm.ldr_w_reg_lsl2(11, 9, 10)
-    asm.add_imm(11, 11, 1)
-    asm.str_w_reg_lsl2(11, 9, 10)
+    asm.add_imm(7, 8, 1)
+    asm.ldr_w_reg_lsl2(6, 24, 7)
+    asm.add_imm(6, 6, 1)
+    asm.str_w_reg_lsl2(6, 24, 7)
 
-    asm.add_imm(23, 23, 1)
-    asm.b("_cp_prov_loop")
+    asm.subs_imm(20, 20, 1)
+    asm.b_cond("ne", "_cp_prov_loop")
+    asm.b("_cp_prov_done")
 
     asm.label("_cp_num_degen")
     emit_exit(asm, EXIT_NUMERICAL_DEGENERACY)
@@ -831,6 +913,11 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.str_d(29, CTX_REG, CTX_CUR_TOT_C)
     asm.str_d(30, CTX_REG, CTX_CUR_TOT_SUB)
     asm.str_d(31, CTX_REG, CTX_CUR_TOT_MED)
+
+    # Reload n_prov (x20), n_services (x21), n_groups (x22) for Pass 1D
+    asm.ldr(20, CTX_REG, CTX_CUR_N_PROV)
+    asm.ldr(21, CTX_REG, CTX_N_SERVICES)
+    asm.ldr(22, CTX_REG, CTX_N_GROUPS)
 
     # ---------------- Pass 1D: Peer-Group CSR Build & Benchmarking ----------------
     asm.ldr(0, CTX_REG, CTX_SC_GOFF)
@@ -1066,7 +1153,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.b("_cp_grp_loop")
     asm.label("_cp_grp_done")
 
-    # National P90 & P99 for ACR, Intensity, HHI when full_stats == 1
+    # National P90 & P99 for ACR, Intensity, HHI when full_stats == 1 (32-byte NEON memcpy)
     asm.cbz(24, "_cp_ret")
     for tag, src_off, np90_off, np99_off in [
         ("nat_acr", CTX_CUR_PROV_ACR, CTX_CUR_NP90_ACR, CTX_CUR_NP99_ACR),
@@ -1075,13 +1162,21 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     ]:
         asm.ldr(0, CTX_REG, src_off)
         asm.ldr(1, CTX_REG, CTX_SC_SORT)
-        asm.movz(2, 0)
+        asm.mov(2, 20)
+        asm.subs_imm(2, 2, 4)
+        asm.b_cond("cc", f"_cp_cpy_{tag}_t4")
+        asm.label(f"_cp_cpy_{tag}_v4")
+        asm.ldp_q_post(0, 1, 0, 32)
+        asm.stp_q_post(0, 1, 1, 32)
+        asm.subs_imm(2, 2, 4)
+        asm.b_cond("hs", f"_cp_cpy_{tag}_v4")
+        asm.label(f"_cp_cpy_{tag}_t4")
+        asm.add_imm(2, 2, 4)
         asm.label(f"_cp_cpy_{tag}")
-        asm.cmp(2, 20)
-        asm.b_cond("hs", f"_cp_cpy_{tag}_done")
-        asm.ldr_d_reg_lsl3(0, 0, 2)
-        asm.str_d_reg_lsl3(0, 1, 2)
-        asm.add_imm(2, 2, 1)
+        asm.cbz(2, f"_cp_cpy_{tag}_done")
+        asm.ldr_d_post(0, 0, 8)
+        asm.str_d_post(0, 1, 8)
+        asm.sub_imm(2, 2, 1)
         asm.b(f"_cp_cpy_{tag}")
         asm.label(f"_cp_cpy_{tag}_done")
 
@@ -1327,7 +1422,7 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(19, CTX_REG, CTX_IN_PATH)
     asm.str(20, CTX_REG, CTX_OUT_PATH)
 
-    # Open, fstat64, lseek, mmap input RO (min_size = 128 B)
+    # Open, fstat64, lseek, mmap input RO (min_size = 128 B); keep in_fd open to pin inode
     asm.mov(0, 19)
     asm.mov_imm64(1, IN_HEADER_BYTES)
     asm.bl("_open_mmap_ro")
@@ -1335,13 +1430,12 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(1, CTX_REG, CTX_IN_SIZE)
     asm.str(2, CTX_REG, CTX_IN_DEV)
     asm.str(3, CTX_REG, CTX_IN_INO)
+    asm.str(4, CTX_REG, CTX_IN_FD)
 
-    # Check input != output aliasing BEFORE touching output path (exit 4)
+    # Fast exact-path aliasing reject (authoritative TOCTOU-free fstat64 check runs inside _write_file)
     asm.ldr(0, CTX_REG, CTX_IN_PATH)
     asm.ldr(1, CTX_REG, CTX_OUT_PATH)
-    asm.ldr(2, CTX_REG, CTX_IN_DEV)
-    asm.ldr(3, CTX_REG, CTX_IN_INO)
-    asm.bl("_check_not_same_file")
+    asm.bl("_check_not_same_path")
 
     # ---------------- Header & Bounds Validation (exit 3) ----------------
     asm.ldr(19, CTX_REG, CTX_IN_PTR)
@@ -1432,6 +1526,7 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.madd(0, 21, 1, 0)
     asm.movz(1, 21)
     asm.madd(0, 22, 1, 0)
+    asm.str(0, CTX_REG, CTX_N_OUT_F64)
     asm.lsl_imm(0, 0, 3)
     asm.add_imm(0, 0, OUT_HEADER_BYTES)
     asm.str(0, CTX_REG, CTX_OUT_BYTES)
@@ -1481,13 +1576,14 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
 
     # Scratchpad sizes (each aligned to 16 B):
     #   row_c_alw: max_rows * 8
-    #   row_p_bar: max_rows * 8
+    #   svc_qc:    n_services * 16 (L1D-hot interleaved {Q, C} for NEON fadd.2d scatter)
     #   sort_buf:  max_prov * 8
     #   grp_off:   (G + 1) * 4
     #   grp_cur:   G * 4
     #   grp_mem:   max_prov * 4
     asm.lsl_imm(2, 25, 3)
     _emit_align16(asm, 2, 7)      # x2 = sz_row_f64
+    asm.lsl_imm(8, 21, 4)         # x8 = sz_svc_qc = n_services * 16 (already 16-byte aligned)
     asm.lsl_imm(3, 26, 3)
     _emit_align16(asm, 3, 7)      # x3 = sz_sort
     asm.add_imm(4, 22, 1)
@@ -1498,24 +1594,23 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.lsl_imm(6, 26, 2)
     _emit_align16(asm, 6, 7)      # x6 = sz_gmem
 
-    asm.add(0, 2, 2)
+    asm.add(0, 2, 8)
     asm.add(0, 0, 3)
     asm.add(0, 0, 4)
     asm.add(0, 0, 5)
     asm.add(0, 0, 6)
-    # Save sizes across mmap_anon in x24..x27? No, compute offsets after mmap in x19-x23 or save to stack!
-    asm.stp_pre(2, 3, SP, -16)
-    asm.stp_pre(4, 5, SP, -16)
-    asm.stp_pre(6, 0, SP, -16)
+    asm.stp_pre(2, 8, SP, -16)
+    asm.stp_pre(3, 4, SP, -16)
+    asm.stp_pre(5, 6, SP, -16)
     emit_mmap_anon(asm, 0, 10, err_code=6)  # x10 = scratch_base
-    asm.ldp_post(6, 0, SP, 16)
-    asm.ldp_post(4, 5, SP, 16)
-    asm.ldp_post(2, 3, SP, 16)
+    asm.ldp_post(5, 6, SP, 16)
+    asm.ldp_post(3, 4, SP, 16)
+    asm.ldp_post(2, 8, SP, 16)
 
     asm.str(10, CTX_REG, CTX_SC_CALW)
     asm.add(10, 10, 2)
-    asm.str(10, CTX_REG, CTX_SC_PBAR)
-    asm.add(10, 10, 2)
+    asm.str(10, CTX_REG, CTX_SC_PBAR)  # holds L1D-hot interleaved svc_QC
+    asm.add(10, 10, 8)
     asm.str(10, CTX_REG, CTX_SC_SORT)
     asm.add(10, 10, 3)
     asm.str(10, CTX_REG, CTX_SC_GOFF)
@@ -1524,33 +1619,18 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.add(10, 10, 5)
     asm.str(10, CTX_REG, CTX_SC_GMEM)
 
-    # Pre-touch anonymous output and scratch pages (16 KiB stride) outside the compute timer
-    # so virtual memory minor page faults do not pollute compute-only CNTVCT_EL0 measurements
+    # Pre-zero ALL output and scratch buffers outside compute timer identically to C `memset(..., 0, ...)`
     asm.ldr(0, CTX_REG, CTX_OUT_BUF)
     asm.ldr(1, CTX_REG, CTX_OUT_BYTES)
-    asm.movz(2, 0)
-    asm.label("_touch_out_loop")
-    asm.cmp(2, 1)
-    asm.b_cond("hs", "_touch_out_done")
-    asm.movz(3, 0)
-    asm.strb_reg(3, 0, 2)
-    asm.add_imm(2, 2, 4, shift12=True)  # += 16384 (0x4000)
-    asm.b("_touch_out_loop")
-    asm.label("_touch_out_done")
+    asm.lsr_imm(1, 1, 3)  # out_bytes is always a multiple of 8
+    _emit_zero_u64_loop(asm, 0, 1, 2, "_touch_out")
 
     asm.ldr(0, CTX_REG, CTX_SC_CALW)
     asm.ldr(1, CTX_REG, CTX_SC_GMEM)
     asm.sub(1, 1, 0)
-    asm.add(1, 1, 6)  # total scratchpad size = (sc_gmem - sc_calw) + sz_gmem
-    asm.movz(2, 0)
-    asm.label("_touch_sc_loop")
-    asm.cmp(2, 1)
-    asm.b_cond("hs", "_touch_sc_done")
-    asm.movz(3, 0)
-    asm.strb_reg(3, 0, 2)
-    asm.add_imm(2, 2, 4, shift12=True)  # += 16384 (0x4000)
-    asm.b("_touch_sc_loop")
-    asm.label("_touch_sc_done")
+    asm.add(1, 1, 6)      # total scratchpad bytes (16-byte aligned)
+    asm.lsr_imm(1, 1, 3)  # count of 8-byte words
+    _emit_zero_u64_loop(asm, 0, 1, 2, "_touch_sc")
 
     # ---------------- Start Hardware Compute Timer ----------------
     asm.isb()
@@ -1693,37 +1773,8 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.str(0, CTX_REG, CTX_BEN_P1)
     asm.bl("_bennet_decompose")
 
-    # ---------------- Stop Hardware Compute Timer & Overflow-Safe ns Conversion ----------------
-    asm.isb()
-    asm.mrs_cntvct(9)
-    asm.ldr(10, CTX_REG, CTX_T_START)
-    asm.sub(9, 9, 10)  # x9 = ticks
-    asm.ldr(10, CTX_REG, CTX_FREQ_HZ)  # x10 = freq_hz
-    # compute_ns = (ticks / freq) * 1e9 + ((ticks % freq) * 1e9) / freq
-    asm.udiv(11, 9, 10)        # q = ticks / freq
-    asm.msub(12, 11, 10, 9)    # r = ticks - q * freq
-    asm.mov_imm64(13, 1_000_000_000)
-    asm.mul(14, 11, 13)        # q * 1e9
-    asm.mul(15, 12, 13)        # r * 1e9
-    asm.udiv(15, 15, 10)       # (r * 1e9) / freq
-    asm.add(14, 14, 15)        # x14 = compute_ns
-
-    # ---------------- Populate 192-Byte CBOT Output Header ----------------
+    # ---------------- Populate FP64 Summary Header & Full Post-Compute 0x7FF Finiteness Scan ----------------
     asm.ldr(19, CTX_REG, CTX_OUT_BUF)
-    asm.mov_imm64(0, OUT_MAGIC_VER)
-    asm.str(0, 19, 0)
-    for out_off, ctx_off in [
-        (8, CTX_N_PROV_0),
-        (16, CTX_N_PROV_1),
-        (24, CTX_N_SERVICES),
-        (32, CTX_N_GROUPS),
-    ]:
-        asm.ldr(0, CTX_REG, ctx_off)
-        asm.str(0, 19, out_off)
-    asm.str(9, 19, 40)   # cntvct_ticks
-    asm.str(10, 19, 48)  # cntfrq_hz
-    asm.str(14, 19, 56)  # compute_ns
-
     for out_off, ctx_off in [
         (64, CTX_TOT_C0),
         (72, CTX_CUR_TOT_C),
@@ -1745,19 +1796,64 @@ def build_claimsbench_binary(out_path: pathlib.Path | None = None) -> dict:
         asm.ldr(0, CTX_REG, ctx_off)
         asm.str(0, 19, out_off)
 
-    # ---------------- Write Output File & Exit 0 ----------------
+    # Scan ALL 15 header FP64 summary scalars + ALL n_out_f64 payload values for IEEE-754 0x7FF (NaN/Inf -> exit 11)
+    asm.add_imm(0, 19, 64)
+    asm.movz(1, 15)
+    asm.bl("_check_all_finite")
+    asm.add_imm(0, 19, OUT_HEADER_BYTES)
+    asm.ldr(1, CTX_REG, CTX_N_OUT_F64)
+    asm.bl("_check_all_finite")
+
+    # ---------------- Stop Hardware Compute Timer & Overflow-Safe ns Conversion ----------------
+    asm.isb()
+    asm.mrs_cntvct(9)
+    asm.ldr(10, CTX_REG, CTX_T_START)
+    asm.sub(9, 9, 10)  # x9 = ticks
+    asm.ldr(10, CTX_REG, CTX_FREQ_HZ)  # x10 = freq_hz
+    # compute_ns = (ticks / freq) * 1e9 + ((ticks % freq) * 1e9) / freq
+    asm.udiv(11, 9, 10)        # q = ticks / freq
+    asm.msub(12, 11, 10, 9)    # r = ticks - q * freq
+    asm.mov_imm64(13, 1_000_000_000)
+    asm.mul(14, 11, 13)        # q * 1e9
+    asm.mul(15, 12, 13)        # r * 1e9
+    asm.udiv(15, 15, 10)       # (r * 1e9) / freq
+    asm.add(14, 14, 15)        # x14 = compute_ns
+
+    # Populate CBOT u64 header metadata & timer fields
+    asm.mov_imm64(0, OUT_MAGIC_VER)
+    asm.str(0, 19, 0)
+    for out_off, ctx_off in [
+        (8, CTX_N_PROV_0),
+        (16, CTX_N_PROV_1),
+        (24, CTX_N_SERVICES),
+        (32, CTX_N_GROUPS),
+    ]:
+        asm.ldr(0, CTX_REG, ctx_off)
+        asm.str(0, 19, out_off)
+    asm.str(9, 19, 40)   # cntvct_ticks
+    asm.str(10, 19, 48)  # cntfrq_hz
+    asm.str(14, 19, 56)  # compute_ns
+
+    # ---------------- TOCTOU-Free Verified Write, Close Input FD, Exit 0 ----------------
     asm.ldr(0, CTX_REG, CTX_OUT_PATH)
     asm.ldr(1, CTX_REG, CTX_OUT_BUF)
     asm.ldr(2, CTX_REG, CTX_OUT_BYTES)
+    asm.ldr(3, CTX_REG, CTX_IN_DEV)
+    asm.ldr(4, CTX_REG, CTX_IN_INO)
     asm.bl("_write_file")
+
+    asm.ldr(0, CTX_REG, CTX_IN_FD)
+    asm.movz(16, SYS_CLOSE)
+    asm.svc(0x80)
     emit_exit(asm, 0)
 
     # ---------------- Subroutines ----------------
     emit_open_lseek_mmap_ro_subroutine(asm)
-    emit_check_not_same_file_subroutine(asm)
+    emit_check_not_same_path_subroutine(asm)
     emit_write_file_subroutine(asm)
     _emit_map_period_subroutine(asm)
     _emit_validate_period_subroutine(asm)
+    _emit_check_all_finite_subroutine(asm)
     _emit_heapsort_f64_subroutine(asm)
     _emit_linear_pct_subroutine(asm)
     _emit_compute_period_subroutine(asm)

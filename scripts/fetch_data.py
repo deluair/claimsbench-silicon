@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Primary-source CMS Medicare Inpatient Hospitals data fetcher and SHA-256 verifier.
 
-Primary sources (100% national US Medicare Fee-for-Service IPPS universe, zero mock data):
+Primary sources (published national US Medicare Fee-for-Service Inpatient Hospitals —
+by Provider and Service, CY 2023 & CY 2024, zero mock data; covers acute-care IPPS
+hospitals plus IPPS-exempt Maryland hospitals; ~75% of IPPS discharges after CMS <11
+cell suppression; peer groups are 51 state/jurisdiction hospital peer groups):
   1. CMS Medicare Inpatient Hospitals - by Provider and Service (DY23 / RY25, released 2025-05-22):
      https://data.cms.gov/sites/default/files/2025-05/ca1c9013-8c7c-4560-a4a1-28cf7e43ccc8/MUP_INP_RY25_P03_V10_DY23_PrvSvc.CSV
   2. CMS Medicare Inpatient Hospitals - by Provider and Service (DY24 / RY26, released 2026-04-23):
@@ -16,8 +19,9 @@ CMS data integrity & suppression rules enforced explicitly:
     and Medicare program payments (`Avg_Mdcr_Pymt_Amt`) are stored strictly separately.
 
 By default (no flags or `--verify`), this script runs strictly read-only and fails
-closed if `data/manifest.json` is missing, empty, or any pinned file fails LF or
-SHA-256 verification. Pass `--refresh` to re-download and rebuild derived files.
+closed if `data/manifest.json` is missing, incomplete, contains unexpected entries,
+or any pinned raw/derived file or decompressed raw CSV fails LF or SHA-256 verification.
+Pass `--refresh` (mutually exclusive with `--verify`) to re-download and rebuild.
 """
 
 from __future__ import annotations
@@ -57,6 +61,20 @@ CMS_INP_2024_URL = (
 
 TEXT_FILES = {
     "data/cms_inpatient_metadata.json",
+}
+
+EXPECTED_PINNED_FILES = frozenset(
+    {
+        "data/raw/MUP_INP_RY25_P03_V10_DY23_PrvSvc.csv.gz",
+        "data/raw/MUP_INP_RY26_P03_V10_DY24_PrvSvc.csv.gz",
+        "data/cms_inpatient_2023_2024.bin",
+        "data/cms_inpatient_metadata.json",
+    }
+)
+
+EXPECTED_RAW_SOURCES = {
+    "cms_inpatient_2023": "data/raw/MUP_INP_RY25_P03_V10_DY23_PrvSvc.csv.gz",
+    "cms_inpatient_2024": "data/raw/MUP_INP_RY26_P03_V10_DY24_PrvSvc.csv.gz",
 }
 
 
@@ -190,12 +208,13 @@ def _build_period_arrays(
     }, prov_meta
 
 
-def verify_manifest() -> int:
-    if not MANIFEST_PATH.is_file():
-        print(f"FAIL: missing manifest {MANIFEST_PATH}", file=sys.stderr)
+def verify_manifest(manifest_path: pathlib.Path | None = None) -> int:
+    mpath = manifest_path or MANIFEST_PATH
+    if not mpath.is_file():
+        print(f"FAIL: missing manifest {mpath}", file=sys.stderr)
         return 1
     try:
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
     except Exception as exc:
         print(f"FAIL: corrupt manifest JSON: {exc}", file=sys.stderr)
         return 1
@@ -203,7 +222,23 @@ def verify_manifest() -> int:
     if not isinstance(files, dict) or len(files) == 0:
         print("FAIL: manifest has empty or missing 'files' map", file=sys.stderr)
         return 1
-    for rel, meta in files.items():
+
+    # Fail closed on missing OR extra pinned file entries (exact-set coverage)
+    got_keys = set(files.keys())
+    if got_keys != EXPECTED_PINNED_FILES:
+        missing = sorted(EXPECTED_PINNED_FILES - got_keys)
+        extra = sorted(got_keys - EXPECTED_PINNED_FILES)
+        print(
+            f"FAIL: manifest 'files' set mismatch (missing={missing}, extra={extra})",
+            file=sys.stderr,
+        )
+        return 1
+
+    for rel in sorted(EXPECTED_PINNED_FILES):
+        meta = files[rel]
+        if not isinstance(meta, dict):
+            print(f"FAIL: invalid metadata entry for {rel}", file=sys.stderr)
+            return 1
         p = ROOT / rel
         if not p.is_file():
             print(f"FAIL: missing pinned file {rel}", file=sys.stderr)
@@ -222,7 +257,38 @@ def verify_manifest() -> int:
             )
             return 1
         print(f"  OK {rel}: {got_sz:,} B sha256={got_sha[:16]}...")
-    print(f"PASS: verified {len(files)} pinned primary-source & derived files.")
+
+    # Also verify decompressed raw CMS CSV byte counts and SHA-256 digests
+    sources = manifest.get("sources")
+    if not isinstance(sources, dict) or set(sources.keys()) != set(EXPECTED_RAW_SOURCES.keys()):
+        print("FAIL: manifest 'sources' missing required CMS source entries", file=sys.stderr)
+        return 1
+    for src_key, gz_rel in sorted(EXPECTED_RAW_SOURCES.items()):
+        src_meta = sources[src_key]
+        if not isinstance(src_meta, dict):
+            print(f"FAIL: invalid source metadata for {src_key}", file=sys.stderr)
+            return 1
+        try:
+            raw_csv = gzip.decompress((ROOT / gz_rel).read_bytes())
+        except Exception as exc:
+            print(f"FAIL: could not decompress {gz_rel}: {exc}", file=sys.stderr)
+            return 1
+        raw_sha = sha256_bytes(raw_csv)
+        raw_sz = len(raw_csv)
+        if raw_sha != src_meta.get("raw_csv_sha256") or raw_sz != src_meta.get("raw_csv_bytes"):
+            print(
+                f"FAIL: raw CSV digest mismatch for {src_key} "
+                f"(bytes {raw_sz} vs {src_meta.get('raw_csv_bytes')}, "
+                f"sha256 {raw_sha} vs {src_meta.get('raw_csv_sha256')})",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"  OK raw CSV {src_key}: {raw_sz:,} B sha256={raw_sha[:16]}...")
+
+    print(
+        f"PASS: verified exact set of {len(files)} pinned files + "
+        f"{len(EXPECTED_RAW_SOURCES)} decompressed raw CMS CSV digests."
+    )
     return 0
 
 
@@ -357,10 +423,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Verify or refresh pinned CMS Medicare Inpatient Hospitals 2023-2024 datasets."
     )
-    ap.add_argument("--verify", action="store_true", help="Read-only SHA-256 & LF verification (default).")
-    ap.add_argument("--refresh", action="store_true", help="Download primary sources and rebuild files.")
-    ap.add_argument("--local-csv-dir", type=pathlib.Path, default=None, help="Optional cached CSV dir.")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="Read-only exact-set SHA-256 & LF verification (default).")
+    mode.add_argument("--refresh", action="store_true", help="Download primary sources and rebuild files.")
+    ap.add_argument("--local-csv-dir", type=pathlib.Path, default=None, help="Optional cached CSV dir (--refresh only).")
     args = ap.parse_args()
+    if args.local_csv_dir is not None and not args.refresh:
+        ap.error("--local-csv-dir can only be used with --refresh")
     if args.refresh:
         return refresh_data(local_csv_dir=args.local_csv_dir)
     return verify_manifest()

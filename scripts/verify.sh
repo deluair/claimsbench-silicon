@@ -21,7 +21,7 @@ echo "=== Gate 1: Pinned Dataset Integrity (READ-ONLY) ==="
 echo "=== Gate 2: Build Raw ARM64+NEON Binary & Matched C Baselines ==="
 PYTHONPATH=. "${PY_RUN[@]}" silicon/build_claimsbench.py
 mkdir -p build
-clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror baselines/c/claimsbench_c.c -lm -o build/claimsbench_c
+clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror baselines/c/claimsbench_c.c -lm -o build/claimsbench_c
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/claimsbench_c_simd.c -lm -o build/claimsbench_c_simd
 nm -u dist/claimsbench_arm64
 codesign -vvv dist/claimsbench_arm64
@@ -77,16 +77,43 @@ assert jpg.read_bytes()[:2] == b"\xff\xd8", "Invalid JPEG magic"
 
 p = b["parity"]
 assert p["arm64_vs_oracle_max_rel_err"] < 1e-12
+assert p["arm64_vs_oracle_rel_class"] in {"A", "B"}
 assert p["arm64_vs_oracle_max_ratio_abs_err"] < 1e-13
 assert p["arm64_vs_oracle_ratio_class"] == "A"
+assert p["arm64_vs_neon_c_byte_identical"] is True
 assert p["arm64_vs_neon_c_class"] == "A"
 assert p["bennet_service_identity_class"] == "A"
 assert p["bennet_group_identity_class"] == "A"
 
+# Cross-check README & chart receipt consistency against data/benchmark_results.json
+readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+wl = b["workload"]
+tm = b["timings"]
+nat = b["empirical"]["national"]
+cw_pci = b["empirical"]["bennet_crosswalk_adjusted"]["pci_fy2024_crosswalk"]
+for needle in [
+    f"{actual_sz:,}",
+    actual_sha[:12],
+    f"{wl['exact_output_f64_arrays']:,}",
+    f"**{tm['arm64']['median_ms']:.3f}**",
+    f"**{tm['neon_c']['median_ms']:.3f}**",
+    f"**{tm['scalar_c']['median_ms']:.3f}**",
+    f"${nat['total_allowed_2023']/1e9:.2f}B",
+    f"${nat['total_allowed_2024']/1e9:.2f}B",
+    f"+${cw_pci['price_effect']/1e9:.2f}B",
+    f"-${abs(cw_pci['volume_effect'])/1e9:.2f}B",
+]:
+    assert needle in readme, f"README.md missing live receipt value: {needle!r}"
+assert "67,000+" not in readme, "Stale '67,000+' output count must not appear in README.md"
+assert png.stat().st_mtime >= pathlib.Path("data/benchmark_results.json").stat().st_mtime - 5.0, (
+    "Chart PNG appears older than data/benchmark_results.json; regenerate with scripts/plot_benchmark.py"
+)
+
 print(
     f"  OK binary={actual_sz:,} B sha256={actual_sha[:12]}... | {png.name} ({w}x{h}, {png.stat().st_size:,} B) | "
-    f"ARM64={b['timings']['arm64']['median_ms']:.3f} ms | "
-    f"Parity Ratio={p['arm64_vs_oracle_ratio_class']} NEON-C={p['arm64_vs_neon_c_class']} "
+    f"ARM64={tm['arm64']['median_ms']:.3f} ms | "
+    f"BitIdentical(NEON-C)={p['arm64_vs_neon_c_byte_identical']} | "
+    f"Parity Ratio={p['arm64_vs_oracle_ratio_class']} Rel={p['arm64_vs_oracle_rel_class']} "
     f"Bennet={p['bennet_service_identity_class']}"
 )
 PY

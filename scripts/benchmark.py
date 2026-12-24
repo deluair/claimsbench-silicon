@@ -64,11 +64,14 @@ def _parity_class(err: float) -> str:
 def _compute_parity(a: dict, b: dict) -> dict[str, float]:
     max_rel = 0.0
     max_ratio_abs = 0.0
+    max_hhi_rel = 0.0
+    max_hhi_abs = 0.0
     ratio_keys = {
         "intensity", "acr", "mcr", "z_int", "z_acr", "z_hhi",
         "int_mean_1", "int_var_1", "int_p90_1", "int_p99_1",
         "acr_mean_1", "acr_var_1", "acr_p90_1", "acr_p99_1",
     }
+    hhi_keys = {"hhi", "hhi_mean_1", "hhi_var_1", "hhi_p90_1", "hhi_p99_1"}
     for k in (
         "tot_c0", "tot_c1", "tot_vol_eff", "tot_price_eff", "tot_entry_exit",
         "nat_p90_acr_1", "nat_p99_acr_1", "nat_p90_int_1", "nat_p99_int_1",
@@ -82,11 +85,70 @@ def _compute_parity(a: dict, b: dict) -> dict[str, float]:
             max_rel = max(max_rel, rel)
             if k in ratio_keys:
                 max_ratio_abs = max(max_ratio_abs, float(np.max(diff)))
-    return {"max_rel_err": max_rel, "max_ratio_abs_err": max_ratio_abs}
+            if k in hhi_keys:
+                max_hhi_rel = max(max_hhi_rel, rel)
+                if k == "hhi":
+                    max_hhi_abs = max(max_hhi_abs, float(np.max(diff)))
+    return {
+        "max_rel_err": max_rel,
+        "max_ratio_abs_err": max_ratio_abs,
+        "max_hhi_rel_err": max_hhi_rel,
+        "max_hhi_abs_err": max_hhi_abs,
+    }
+
+
+def _bennet_crosswalk_summary(
+    services_meta: list[dict], sv: dict[str, np.ndarray], remap: dict[str, str]
+) -> dict:
+    """Recompute exact Bennet decomposition after pooling CMS FY2024/FY2025 recoded MS-DRG families."""
+    agg: dict[str, list[float]] = {}
+    for s in services_meta:
+        code = s["drg_cd"]
+        sid = s["sid"]
+        key = remap.get(code, code)
+        acc = agg.get(key)
+        if acc is None:
+            agg[key] = [float(sv["Q0"][sid]), float(sv["C0"][sid]), float(sv["Q1"][sid]), float(sv["C1"][sid])]
+        else:
+            acc[0] += float(sv["Q0"][sid])
+            acc[1] += float(sv["C0"][sid])
+            acc[2] += float(sv["Q1"][sid])
+            acc[3] += float(sv["C1"][sid])
+
+    vol_tot = prc_tot = ee_tot = 0.0
+    n_cont = n_in = n_out = 0
+    for q0, c0, q1, c1 in agg.values():
+        if q0 > 0.0 and q1 > 0.0:
+            p0 = c0 / q0
+            p1 = c1 / q1
+            vol_tot += 0.5 * (p1 + p0) * (q1 - q0)
+            prc_tot += 0.5 * (q1 + q0) * (p1 - p0)
+            n_cont += 1
+        else:
+            ee_tot += c1 - c0
+            if q1 > 0.0:
+                n_in += 1
+            elif q0 > 0.0:
+                n_out += 1
+    cont_delta = vol_tot + prc_tot
+    return {
+        "n_groups": len(agg),
+        "n_continuing": n_cont,
+        "n_entered": n_in,
+        "n_exited": n_out,
+        "price_effect": prc_tot,
+        "volume_effect": vol_tot,
+        "entry_exit_effect": ee_tot,
+        "continuing_delta": cont_delta,
+        "net_delta": cont_delta + ee_tot,
+        "price_share_of_continuing_pct": (prc_tot / cont_delta * 100.0) if cont_delta != 0.0 else 0.0,
+        "volume_share_of_continuing_pct": (vol_tot / cont_delta * 100.0) if cont_delta != 0.0 else 0.0,
+    }
 
 
 def _summarize_ms(vals: list[float], total_rows: int) -> dict:
     med = statistics.median(vals)
+    k = min(5, len(vals))
     return {
         "reps": len(vals),
         "median_ms": round(med, 4),
@@ -94,6 +156,8 @@ def _summarize_ms(vals: list[float], total_rows: int) -> dict:
         "stdev_ms": round(statistics.stdev(vals), 4) if len(vals) > 1 else 0.0,
         "min_ms": round(min(vals), 4),
         "max_ms": round(max(vals), 4),
+        "first_5_median_ms": round(statistics.median(vals[:k]), 4),
+        "last_5_median_ms": round(statistics.median(vals[-k:]), 4),
         "throughput_mrows_per_sec": round((total_rows / (med / 1e3)) / 1e6, 2),
         "samples_ms": [round(v, 4) for v in vals],
     }
@@ -119,8 +183,21 @@ def main() -> int:
 
     meta = json.loads(META_JSON.read_text(encoding="utf-8"))
     manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
-    inp_unpacked = unpack_input_binary(CMS_BIN.read_bytes())
+    cms_raw_bytes = CMS_BIN.read_bytes()
+    actual_input_bin_bytes = len(cms_raw_bytes)
+    actual_input_bin_sha256 = hashlib.sha256(cms_raw_bytes).hexdigest()
+    pinned_bin = manifest["files"]["data/cms_inpatient_2023_2024.bin"]
+    assert actual_input_bin_sha256 == pinned_bin["sha256"] and actual_input_bin_bytes == pinned_bin["bytes"], (
+        "Benchmark input binary on disk does not match data/manifest.json!"
+    )
+    inp_unpacked = unpack_input_binary(cms_raw_bytes)
     total_rows = int(inp_unpacked["n_rows_0"] + inp_unpacked["n_rows_1"])
+    exact_output_f64_arrays = int(
+        9 * inp_unpacked["n_prov_0"]
+        + 10 * inp_unpacked["n_prov_1"]
+        + 10 * inp_unpacked["n_services"]
+        + 21 * inp_unpacked["n_groups"]
+    )
 
     arm_insns, arm_neon = _count_neon_2d(arm_bin)
     neonc_insns, neonc_neon = _count_neon_2d(neon_c_bin)
@@ -137,6 +214,7 @@ def main() -> int:
     wall_ms: dict[str, list[float]] = {k: [] for k in order}
     cntfrq_hz: dict[str, int] = {}
     last_outputs: dict[str, dict] = {}
+    last_raw_outputs: dict[str, bytes] = {}
 
     with tempfile.TemporaryDirectory() as td:
         td_p = pathlib.Path(td)
@@ -154,11 +232,13 @@ def main() -> int:
                 t0 = time.perf_counter()
                 subprocess.run([str(native_engines[k]), str(CMS_BIN), str(out_p)], check=True)
                 t1 = time.perf_counter()
-                parsed = unpack_output_binary(out_p.read_bytes())
+                raw_out = out_p.read_bytes()
+                parsed = unpack_output_binary(raw_out)
                 compute_ms[k].append(parsed["compute_ns"] / 1e6)
                 wall_ms[k].append((t1 - t0) * 1e3)
                 cntfrq_hz[k] = int(parsed["cntfrq_hz"])
                 last_outputs[k] = parsed
+                last_raw_outputs[k] = raw_out
 
     # Python NumPy/Pandas oracle (warm-up + timed reps)
     _ = run_oracle(inp_unpacked)
@@ -176,6 +256,10 @@ def main() -> int:
     p_arm_ora = _compute_parity(arm_out, ora)
     p_arm_neonc = _compute_parity(arm_out, neonc_out)
     p_arm_scalarc = _compute_parity(arm_out, scalarc_out)
+    arm_neonc_byte_identical = (
+        last_raw_outputs["arm64"][:40] + last_raw_outputs["arm64"][64:]
+        == last_raw_outputs["neon_c"][:40] + last_raw_outputs["neon_c"][64:]
+    )
 
     # Exact Bennet identity residuals on ARM64 output
     sv = arm_out["svc"]
@@ -273,7 +357,40 @@ def main() -> int:
             }
         )
 
-    # Top intensity & HHI hospital examples (2024, >= 200 discharges to exclude tiny specialty artifacts for intensity)
+    # Crosswalk-adjusted Bennet decompositions (FY2024 PCI recoding & FY2025 spinal fusion recoding)
+    pci_remap = {"246": "PCI_MCC", "321": "PCI_MCC", "247": "PCI_NOMCC", "322": "PCI_NOMCC"}
+    pci_spinal_remap = dict(pci_remap)
+    for _cd in ("453", "454", "455", "459", "460", "402", "426", "427", "428", "430", "448", "451"):
+        pci_spinal_remap[_cd] = "SPINAL_FUSION_FY25"
+    code_to_sid = {s["drg_cd"]: s["sid"] for s in services_meta}
+
+    def _family_totals(codes: list[str]) -> dict:
+        q0 = float(sum(sv["Q0"][code_to_sid[c]] for c in codes if c in code_to_sid))
+        q1 = float(sum(sv["Q1"][code_to_sid[c]] for c in codes if c in code_to_sid))
+        c0 = float(sum(sv["C0"][code_to_sid[c]] for c in codes if c in code_to_sid))
+        c1 = float(sum(sv["C1"][code_to_sid[c]] for c in codes if c in code_to_sid))
+        p0, p1 = c0 / q0, c1 / q1
+        return {
+            "codes": codes,
+            "Q_2023": q0,
+            "Q_2024": q1,
+            "C_2023": c0,
+            "C_2024": c1,
+            "dC": c1 - c0,
+            "vol_eff": 0.5 * (p1 + p0) * (q1 - q0),
+            "price_eff": 0.5 * (q1 + q0) * (p1 - p0),
+        }
+
+    bennet_crosswalk_adjusted = {
+        "pci_fy2024_crosswalk": _bennet_crosswalk_summary(services_meta, sv, pci_remap),
+        "pci_and_spinal_fy2025_crosswalk": _bennet_crosswalk_summary(services_meta, sv, pci_spinal_remap),
+        "pci_pooled_246_247_321_322": _family_totals(["246", "247", "321", "322"]),
+        "spinal_fusion_pooled_fy2025": _family_totals(
+            ["453", "454", "455", "459", "460", "402", "426", "427", "428", "430", "448", "451"]
+        ),
+    }
+
+    # Top intensity & HHI hospital examples (2024, >= 500 discharges to exclude tiny specialty artifacts for intensity)
     p1 = arm_out["p1"]
     big_mask = p1["Q"] >= 500.0
     big_idx = np.where(big_mask)[0]
@@ -348,8 +465,11 @@ def main() -> int:
             "n_services_exited_2023": int(np.sum((sv["Q0"] > 0.0) & (sv["Q1"] == 0.0))),
             "n_services_entered_2024": int(np.sum((sv["Q0"] == 0.0) & (sv["Q1"] > 0.0))),
             "n_groups_states": int(inp_unpacked["n_groups"]),
-            "input_bin_bytes": CMS_BIN.stat().st_size,
-            "input_bin_sha256": manifest["files"]["data/cms_inpatient_2023_2024.bin"]["sha256"],
+            "exact_output_f64_arrays": exact_output_f64_arrays,
+            "exact_header_f64_scalars": 15,
+            "exact_output_f64_total": exact_output_f64_arrays + 15,
+            "input_bin_bytes": actual_input_bin_bytes,
+            "input_bin_sha256": actual_input_bin_sha256,
         },
         "binary": {
             "path": "dist/claimsbench_arm64",
@@ -403,8 +523,12 @@ def main() -> int:
         },
         "parity": {
             "arm64_vs_oracle_max_rel_err": p_arm_ora["max_rel_err"],
+            "arm64_vs_oracle_rel_class": _parity_class(p_arm_ora["max_rel_err"]),
             "arm64_vs_oracle_max_ratio_abs_err": p_arm_ora["max_ratio_abs_err"],
             "arm64_vs_oracle_ratio_class": _parity_class(p_arm_ora["max_ratio_abs_err"]),
+            "arm64_vs_oracle_hhi_max_rel_err": p_arm_ora["max_hhi_rel_err"],
+            "arm64_vs_oracle_hhi_max_abs_err": p_arm_ora["max_hhi_abs_err"],
+            "arm64_vs_neon_c_byte_identical": arm_neonc_byte_identical,
             "arm64_vs_neon_c_max_rel_err": p_arm_neonc["max_rel_err"],
             "arm64_vs_neon_c_class": _parity_class(p_arm_neonc["max_rel_err"]),
             "arm64_vs_scalar_c_max_rel_err": p_arm_scalarc["max_rel_err"],
@@ -452,6 +576,7 @@ def main() -> int:
                 "n_hospitals_z_int_gt_2_2024": int(np.sum(p1["z_int"] > 2.0)),
                 "n_hospitals_hhi_gt_2500_2024": int(np.sum(p1["hhi"] >= 2500.0)),
             },
+            "bennet_crosswalk_adjusted": bennet_crosswalk_adjusted,
             "top_drgs_by_abs_dc": top_drgs_by_abs_dc,
             "top_drgs_by_spend_2024": top_drgs_by_spend_2024,
             "state_summaries_2024": state_summaries,
