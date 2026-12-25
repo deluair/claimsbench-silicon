@@ -6,6 +6,7 @@ import json
 import pathlib
 import re
 import subprocess
+import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN_PATH = REPO_ROOT / "dist" / "claimsbench_arm64"
@@ -113,14 +114,14 @@ def test_manifest_pinned_hashes_readonly(tmp_path: pathlib.Path) -> None:
     bad_raw_m.write_text(json.dumps(bad_raw), encoding="utf-8")
     assert verify_manifest(bad_raw_m) != 0
 
-    # Fail-closed check: --verify --refresh MUST be mutually exclusive (exit != 0, no writes)
+    # Fail-closed check: --verify --refresh MUST be mutually exclusive (argparse exit 2, no writes)
     mut = subprocess.run(
-        ["python3", str(REPO_ROOT / "scripts" / "fetch_data.py"), "--verify", "--refresh"],
+        [sys.executable, str(REPO_ROOT / "scripts" / "fetch_data.py"), "--verify", "--refresh"],
         capture_output=True,
         text=True,
         timeout=10,
     )
-    assert mut.returncode != 0
+    assert mut.returncode == 2 and "not allowed with argument" in mut.stderr
 
 
 def test_zero_workflows_and_zero_personal_leaks() -> None:
@@ -138,6 +139,7 @@ def test_zero_workflows_and_zero_personal_leaks() -> None:
     ]
     leak_re = re.compile(
         r"/" + r"Users/[A-Za-z0-9_.-]+|"
+        r"/" + r"home/[A-Za-z0-9_.-]+|"
         r"/" + r"Volumes/[A-Za-z0-9_.-]+|"
         r"@gmail\.com|"
         r"\$HOME/dotfiles|~/dotfiles|"

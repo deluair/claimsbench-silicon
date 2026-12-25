@@ -6,12 +6,12 @@ cd "$REPO_ROOT"
 
 if [ -x ".venv/bin/python" ]; then
     PY_RUN=(".venv/bin/python")
-elif python3 -c "import pytest, numpy, pandas, matplotlib" >/dev/null 2>&1; then
+elif python3 -c "import sys, pytest, numpy, pandas, matplotlib; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
     PY_RUN=(python3)
 elif command -v uv >/dev/null 2>&1; then
-    PY_RUN=(uv run --no-project --with pytest --with numpy --with pandas --with matplotlib --with pillow python3)
+    PY_RUN=(uv run --no-project --python ">=3.11" --with pytest --with numpy --with pandas --with matplotlib --with pillow python3)
 else
-    echo "ERROR: Python environment missing pytest/numpy/pandas/matplotlib and uv not found"
+    echo "ERROR: Python >=3.11 environment missing pytest/numpy/pandas/matplotlib and uv not found"
     exit 1
 fi
 
