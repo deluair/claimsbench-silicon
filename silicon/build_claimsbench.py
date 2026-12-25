@@ -415,7 +415,11 @@ def _emit_check_all_finite_subroutine(asm: Arm64Asm) -> None:
 
 
 def _emit_heapsort_f64_subroutine(asm: Arm64Asm) -> None:
-    """Iterative in-place O(n log n) ascending Heapsort on FP64 array (hold-val sift-down).
+    """Iterative in-place O(n log n) ascending Heapsort on FP64 array.
+
+    Uses hold-value sift-down with paired `ldp d1, d2` child loads, branchless
+    `csel`/`fcsel` child selection (eliminating 50/50 branch mispredictions on
+    every sift level), bottom-tested loops, and split build-heap / extract-max phases.
 
     Input:  x0 = double *a, x1 = uint64 n
     Preserves x19-x28, FP, LR. Clobbers x2-x7, d0-d3.
@@ -423,54 +427,88 @@ def _emit_heapsort_f64_subroutine(asm: Arm64Asm) -> None:
     asm.label("_heapsort_f64")
     asm.cmp_imm(1, 2)
     asm.b_cond("cc", "_hs_done")
-    asm.lsr_imm(2, 1, 1)  # x2 = start = n / 2
-    asm.mov(3, 1)         # x3 = end = n
+    asm.lsr_imm(2, 1, 1)         # x2 = start = n / 2
+    asm.mov(3, 1)                # x3 = end = n
 
-    asm.label("_hs_outer")
-    asm.cmp_imm(3, 1)
-    asm.b_cond("ls", "_hs_done")
-    asm.cbz(2, "_hs_extract")
-    asm.sub_imm(2, 2, 1)  # start--
+    # Phase 1: Build max-heap (start = n/2 - 1 down to 0)
+    asm.label("_hs_build_outer")
+    asm.sub_imm(2, 2, 1)
     asm.ldr_d_reg_lsl3(0, 0, 2)  # d0 = val = a[start]
     asm.mov(4, 2)                # x4 = root = start
-    asm.b("_hs_sift")
+    asm.lsl_imm(5, 4, 1)
+    asm.add_imm(5, 5, 1)         # x5 = child = 2*root + 1 (< n since start < n/2)
 
-    asm.label("_hs_extract")
+    asm.label("_hs_b_sift")
+    asm.add_imm(6, 5, 1)         # x6 = child + 1
+    asm.add(7, 0, 5, shift_lsl=3)
+    asm.cmp(6, 3)
+    asm.b_cond("hs", "_hs_b_one_child")
+    asm.ldp_d(1, 2, 7, 0)        # d1 = a[child], d2 = a[child+1]
+    asm.fcmp_d(1, 2)
+    asm.csel(5, 5, 6, "ge")      # branchless larger child index
+    asm.fcsel_d(1, 1, 2, "ge")   # branchless larger child value
+
+    asm.label("_hs_b_cmp")
+    asm.fcmp_d(0, 1)
+    asm.b_cond("ge", "_hs_b_place")
+    asm.str_d_reg_lsl3(1, 0, 4)  # a[root] = a[child]
+    asm.mov(4, 5)                # root = child
+    asm.lsl_imm(5, 4, 1)
+    asm.add_imm(5, 5, 1)
+    asm.cmp(5, 3)
+    asm.b_cond("cc", "_hs_b_sift")
+
+    asm.label("_hs_b_place")
+    asm.str_d_reg_lsl3(0, 0, 4)  # a[root] = val (single write on landing)
+    asm.cbnz(2, "_hs_build_outer")
+
+    # Phase 2: Extract max (end = n - 1 down to 1)
+    asm.label("_hs_ext_outer")
     asm.sub_imm(3, 3, 1)         # end--
     asm.ldr_d_reg_lsl3(0, 0, 3)  # d0 = val = a[end]
     asm.ldr_d(3, 0, 0)           # d3 = a[0] (current max)
     asm.str_d_reg_lsl3(3, 0, 3)  # a[end] = a[0]
-    asm.movz(4, 0)               # x4 = root = 0
-
-    asm.label("_hs_sift")
-    asm.lsl_imm(5, 4, 1)
-    asm.add_imm(5, 5, 1)         # x5 = child = 2*root + 1
+    asm.movz(4, 0)               # root = 0
+    asm.movz(5, 1)               # child = 1
     asm.cmp(5, 3)
-    asm.b_cond("hs", "_hs_sift_place")
+    asm.b_cond("hs", "_hs_e_place")
 
-    asm.ldr_d_reg_lsl3(1, 0, 5)  # d1 = a[child]
-    asm.add_imm(6, 5, 1)
+    asm.label("_hs_e_sift")
+    asm.add_imm(6, 5, 1)         # x6 = child + 1
+    asm.add(7, 0, 5, shift_lsl=3)
     asm.cmp(6, 3)
-    asm.b_cond("hs", "_hs_cmp_val")
-    asm.ldr_d_reg_lsl3(2, 0, 6)  # d2 = a[child+1]
+    asm.b_cond("hs", "_hs_e_one_child")
+    asm.ldp_d(1, 2, 7, 0)
     asm.fcmp_d(1, 2)
-    asm.b_cond("ge", "_hs_cmp_val")
-    asm.mov(5, 6)
-    asm.fmov_d(1, 2)
+    asm.csel(5, 5, 6, "ge")
+    asm.fcsel_d(1, 1, 2, "ge")
 
-    asm.label("_hs_cmp_val")
-    asm.fcmp_d(0, 1)             # compare val vs a[child]
-    asm.b_cond("ge", "_hs_sift_place")
-    asm.str_d_reg_lsl3(1, 0, 4)  # a[root] = a[child]
-    asm.mov(4, 5)                # root = child
-    asm.b("_hs_sift")
+    asm.label("_hs_e_cmp")
+    asm.fcmp_d(0, 1)
+    asm.b_cond("ge", "_hs_e_place")
+    asm.str_d_reg_lsl3(1, 0, 4)
+    asm.mov(4, 5)
+    asm.lsl_imm(5, 4, 1)
+    asm.add_imm(5, 5, 1)
+    asm.cmp(5, 3)
+    asm.b_cond("cc", "_hs_e_sift")
 
-    asm.label("_hs_sift_place")
-    asm.str_d_reg_lsl3(0, 0, 4)  # a[root] = val (single write on landing)
-    asm.b("_hs_outer")
+    asm.label("_hs_e_place")
+    asm.str_d_reg_lsl3(0, 0, 4)
+    asm.cmp_imm(3, 1)
+    asm.b_cond("hi", "_hs_ext_outer")
 
     asm.label("_hs_done")
     asm.ret()
+
+    # Cold 1-child landing pads (out-of-line so main sift loop is straight fall-through)
+    asm.label("_hs_b_one_child")
+    asm.ldr_d(1, 7, 0)
+    asm.b("_hs_b_cmp")
+
+    asm.label("_hs_e_one_child")
+    asm.ldr_d(1, 7, 0)
+    asm.b("_hs_e_cmp")
 
 
 def _emit_linear_pct_subroutine(asm: Arm64Asm) -> None:
@@ -482,7 +520,7 @@ def _emit_linear_pct_subroutine(asm: Arm64Asm) -> None:
     """
     asm.label("_linear_pct")
     asm.cbnz(1, "_lp_nonzero")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.ret()
 
     asm.label("_lp_nonzero")
@@ -514,7 +552,7 @@ def _emit_linear_pct_subroutine(asm: Arm64Asm) -> None:
 
 def _emit_zero_u64_loop(asm: Arm64Asm, ptr_reg: int, count_reg: int, rem_reg: int, lbl: str) -> None:
     """Zero `count_reg` 64-bit words starting at `ptr_reg` using 32-byte NEON stores + 8-byte tail."""
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.mov(rem_reg, count_reg)
     asm.subs_imm(rem_reg, rem_reg, 4)
     asm.b_cond("cc", f"{lbl}_t4")
@@ -584,24 +622,17 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.label("_cp_p1ab_vec4")
     asm.ldp_q_post(0, 1, 1, 32)       # v0=(q0,q1), v1=(q2,q3)
     asm.ldp_q_post(2, 3, 2, 32)       # v2=(a0,a1), v3=(a2,a3)
-    asm.ldr_w(7, 0, 0)
-    asm.ldr_w(8, 0, 4)
-    asm.ldr_w(9, 0, 8)
-    asm.ldr_w(10, 0, 12)
-    asm.add_imm(0, 0, 16)
+    asm.ldp_w_post(7, 8, 0, 8)        # w7=sid0, w8=sid1
+    asm.ldp_w_post(9, 10, 0, 8)       # w9=sid2, w10=sid3
     asm.fmul_2d(4, 0, 2)              # v4=(c0,c1)
     asm.fmul_2d(5, 1, 3)              # v5=(c2,c3)
     asm.stp_q_post(4, 5, 3, 32)
     # Pack 4 (q_j, c_j) pairs for single-instruction NEON fadd.2d scatter-accumulate
-    asm.ext_v16b(6, 0, 0, 8)
-    asm.ext_v16b(7, 4, 4, 8)
-    asm.ins_d_from_d0(0, 1, 4)        # v0=(q0, c0)
-    asm.ins_d_from_d0(6, 1, 7)        # v6=(q1, c1)
-    asm.ext_v16b(8, 1, 1, 8)
-    asm.ext_v16b(9, 5, 5, 8)
-    asm.ins_d_from_d0(1, 1, 5)        # v1=(q2, c2)
-    asm.ins_d_from_d0(8, 1, 9)        # v8=(q3, c3)
-    for sid_r, qc_v in [(7, 0), (8, 6), (9, 1), (10, 8)]:
+    asm.zip1_2d(6, 0, 4)              # v6=(q0, c0)
+    asm.zip2_2d(7, 0, 4)              # v7=(q1, c1)
+    asm.zip1_2d(8, 1, 5)              # v8=(q2, c2)
+    asm.zip2_2d(9, 1, 5)              # v9=(q3, c3)
+    for sid_r, qc_v in [(7, 6), (8, 7), (9, 8), (10, 9)]:
         asm.add(11, 4, sid_r, shift_lsl=4)
         asm.ldr_q(16, 11, 0)
         asm.fadd_2d(16, 16, qc_v)
@@ -647,7 +678,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(1, CTX_REG, CTX_CUR_SVC_C)
     asm.ldr(2, CTX_REG, CTX_CUR_SVC_P)
     asm.mov(3, 21)
-    asm.eor_v16b(16, 16, 16)       # v16 = (0.0, 0.0)
+    asm.movi_2d_zero(16)           # v16 = (0.0, 0.0)
     asm.ldr_q_lit(17, "c_one_2d")  # v17 = (1.0, 1.0)
     asm.subs_imm(3, 3, 4)
     asm.b_cond("cc", "_cp_p1b_div_t4")
@@ -690,7 +721,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_post(1, 1, 8)
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_cp_p1b_div_pos")
-    asm.eor_v16b(2, 2, 2)
+    asm.movi_2d_zero(2)
     asm.b("_cp_p1b_div_st")
     asm.label("_cp_p1b_div_pos")
     asm.fdiv_d(2, 1, 0)
@@ -724,78 +755,75 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
 
     asm.ldr_d_lit(14, "c_one_f64")
     asm.ldr_d_lit(15, "c_10000_f64")
-    asm.eor_v16b(29, 29, 29)  # d29 = tot_C
-    asm.eor_v16b(30, 30, 30)  # d30 = tot_sub
-    asm.eor_v16b(31, 31, 31)  # d31 = tot_med
+    asm.movi_2d_zero(29)  # d29 = tot_C
+    asm.movi_2d_zero(30)  # d30 = tot_sub
+    asm.movi_2d_zero(31)  # d31 = tot_med
 
     asm.label("_cp_prov_loop")
-    asm.ldr_w(6, 21, 0)       # s = prov_offsets[p]
-    asm.ldr_w(26, 21, 4)      # e = prov_offsets[p+1]
+    asm.ldp_w(6, 26, 21, 0)   # w6 = s = prov_offsets[p], w26 = e = prov_offsets[p+1]
     asm.add_imm(21, 21, 4)
     asm.sub(26, 26, 6)        # x26 = cnt = e - s
     asm.mov(27, 2)            # x27 = c_alw start for this provider (for HHI)
     asm.mov(6, 26)            # x6 = rem
 
-    # Zero 10 NEON accumulators v16..v25 (Q0, Q1, C0, C1, S0, S1, U0, U1, M0, M1)
-    for vr in range(16, 26):
-        asm.eor_v16b(vr, vr, vr)
+    # Zero primary 5 NEON accumulators with movi.2d #0 (breaks Apple Silicon false deps)
+    for vr in (16, 18, 20, 22, 24):
+        asm.movi_2d_zero(vr)
 
     asm.subs_imm(6, 6, 4)
-    asm.b_cond("cc", "_cp_p1c_vec4_exit")
+    asm.b_cond("cc", "_cp_p1c_vec4_skip")
+    for vr in (17, 19, 21, 23, 25):
+        asm.movi_2d_zero(vr)
     asm.label("_cp_p1c_vec4")
+    asm.ldp_w_post(7, 8, 3, 8)        # w7=sid0, w8=sid1
+    asm.ldp_w_post(0, 16, 3, 8)       # w0=sid2, w16=sid3
     asm.ldp_q_post(0, 1, 1, 32)       # q0, q1
     asm.ldp_q_post(2, 3, 2, 32)       # c_alw0, c_alw1
-    asm.ldr_w(7, 3, 0)
-    asm.ldr_w(8, 3, 4)
-    asm.ldr_d_reg_lsl3(4, 25, 7)
-    asm.ldr_d_reg_lsl3(8, 25, 8)
-    asm.ins_d_from_d0(4, 1, 8)        # v4 = (p_bar0, p_bar1)
-    asm.ldr_w(7, 3, 8)
-    asm.ldr_w(8, 3, 12)
-    asm.add_imm(3, 3, 16)
-    asm.ldr_d_reg_lsl3(5, 25, 7)
-    asm.ldr_d_reg_lsl3(8, 25, 8)
-    asm.ins_d_from_d0(5, 1, 8)        # v5 = (p_bar2, p_bar3)
+    asm.ldr_d_reg_lsl3(4, 25, 7)      # p_bar0
+    asm.ldr_d_reg_lsl3(8, 25, 8)      # p_bar1
+    asm.ldr_d_reg_lsl3(5, 25, 0)      # p_bar2
+    asm.ldr_d_reg_lsl3(9, 25, 16)     # p_bar3
     asm.ldp_q_post(6, 7, 4, 32)       # p_sub0, p_sub1
+    asm.ldp_q_post(10, 11, 5, 32)     # p_med0, p_med1
+    asm.zip1_2d(4, 4, 8)              # v4 = (p_bar0, p_bar1)
+    asm.zip1_2d(5, 5, 9)              # v5 = (p_bar2, p_bar3)
     asm.fadd_2d(16, 16, 0)
     asm.fadd_2d(17, 17, 1)
     asm.fadd_2d(18, 18, 2)
     asm.fadd_2d(19, 19, 3)
-    asm.fmla_2d(20, 0, 4)
-    asm.fmla_2d(21, 1, 5)
     asm.fmla_2d(22, 0, 6)
     asm.fmla_2d(23, 1, 7)
-    asm.ldp_q_post(2, 3, 5, 32)       # p_med0, p_med1
-    asm.fmla_2d(24, 0, 2)
-    asm.fmla_2d(25, 1, 3)
+    asm.fmla_2d(24, 0, 10)
+    asm.fmla_2d(25, 1, 11)
+    asm.fmla_2d(20, 0, 4)
+    asm.fmla_2d(21, 1, 5)
     asm.subs_imm(6, 6, 4)
     asm.b_cond("hs", "_cp_p1c_vec4")
 
-    asm.label("_cp_p1c_vec4_exit")
-    asm.add_imm(6, 6, 4)
     asm.fadd_2d(16, 16, 17)
     asm.fadd_2d(18, 18, 19)
     asm.fadd_2d(20, 20, 21)
     asm.fadd_2d(22, 22, 23)
     asm.fadd_2d(24, 24, 25)
 
+    asm.label("_cp_p1c_vec4_skip")
+    asm.add_imm(6, 6, 4)
+
     asm.cmp_imm(6, 2)
     asm.b_cond("cc", "_cp_p1c_horiz")
+    asm.ldp_w_post(7, 8, 3, 8)
     asm.ldr_q_post(0, 1, 16)
     asm.ldr_q_post(2, 2, 16)
-    asm.ldr_w(7, 3, 0)
-    asm.ldr_w(8, 3, 4)
-    asm.add_imm(3, 3, 8)
     asm.ldr_d_reg_lsl3(4, 25, 7)
     asm.ldr_d_reg_lsl3(8, 25, 8)
-    asm.ins_d_from_d0(4, 1, 8)
     asm.ldr_q_post(6, 4, 16)
     asm.ldr_q_post(7, 5, 16)
+    asm.zip1_2d(4, 4, 8)
     asm.fadd_2d(16, 16, 0)
     asm.fadd_2d(18, 18, 2)
-    asm.fmla_2d(20, 0, 4)
     asm.fmla_2d(22, 0, 6)
     asm.fmla_2d(24, 0, 7)
+    asm.fmla_2d(20, 0, 4)
     asm.sub_imm(6, 6, 2)
 
     asm.label("_cp_p1c_horiz")
@@ -833,12 +861,12 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
 
     # HHI NEON .2d pass: HHI = 10000 * sum((row_c_alw[i] * inv_C)^2)
     asm.dup_2d_elem0(26, 0)  # v26 = (inv_C, inv_C)
-    asm.eor_v16b(27, 27, 27)
-    asm.eor_v16b(28, 28, 28)
+    asm.movi_2d_zero(27)
     asm.mov(6, 26)           # rem = cnt (x27 already points to c_alw start)
 
     asm.subs_imm(6, 6, 4)
-    asm.b_cond("cc", "_cp_hhi_vec4_exit")
+    asm.b_cond("cc", "_cp_hhi_vec4_skip")
+    asm.movi_2d_zero(28)
     asm.label("_cp_hhi_vec4")
     asm.ldp_q_post(1, 2, 27, 32)
     asm.fmul_2d(3, 1, 26)
@@ -847,10 +875,10 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.fmla_2d(28, 4, 4)
     asm.subs_imm(6, 6, 4)
     asm.b_cond("hs", "_cp_hhi_vec4")
-
-    asm.label("_cp_hhi_vec4_exit")
-    asm.add_imm(6, 6, 4)
     asm.fadd_2d(27, 27, 28)
+
+    asm.label("_cp_hhi_vec4_skip")
+    asm.add_imm(6, 6, 4)
     asm.cmp_imm(6, 2)
     asm.b_cond("cc", "_cp_hhi_horiz")
     asm.ldr_q_post(1, 27, 16)
@@ -974,7 +1002,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.cbnz(27, "_cp_grp_nonempty")
     # Empty group: zero all stats if full_stats
     asm.cbz(24, "_cp_grp_next")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     for off_stat in (
         CTX_CUR_GRP_IM, CTX_CUR_GRP_IV, CTX_CUR_GRP_IP90, CTX_CUR_GRP_IP99,
         CTX_CUR_GRP_AM, CTX_CUR_GRP_AV, CTX_CUR_GRP_AP90, CTX_CUR_GRP_AP99,
@@ -986,9 +1014,9 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
 
     asm.label("_cp_grp_nonempty")
     # Pass 1: means (d16=sum_i, d17=sum_a, d18=sum_h)
-    asm.eor_v16b(16, 16, 16)
-    asm.eor_v16b(17, 17, 17)
-    asm.eor_v16b(18, 18, 18)
+    asm.movi_2d_zero(16)
+    asm.movi_2d_zero(17)
+    asm.movi_2d_zero(18)
     asm.ldr(0, CTX_REG, CTX_SC_GMEM)
     asm.ldr(1, CTX_REG, CTX_CUR_PROV_INT)
     asm.ldr(2, CTX_REG, CTX_CUR_PROV_ACR)
@@ -1018,9 +1046,9 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.fmul_d(18, 18, 19)            # d18 = mh
 
     # Pass 2: centered population variances (d20=vi, d21=va, d22=vh)
-    asm.eor_v16b(20, 20, 20)
-    asm.eor_v16b(21, 21, 21)
-    asm.eor_v16b(22, 22, 22)
+    asm.movi_2d_zero(20)
+    asm.movi_2d_zero(21)
+    asm.movi_2d_zero(22)
     asm.mov(4, 25)
     asm.label("_cp_gv_loop")
     asm.cmp(4, 26)
@@ -1061,7 +1089,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     # z_int
     asm.fcmp_d_zero(23)
     asm.b_cond("gt", "_cp_gz_i_pos")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.b("_cp_gz_i_st")
     asm.label("_cp_gz_i_pos")
     asm.ldr_d_reg_lsl3(0, 1, 5)
@@ -1073,7 +1101,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     # z_acr
     asm.fcmp_d_zero(24)
     asm.b_cond("gt", "_cp_gz_a_pos")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.b("_cp_gz_a_st")
     asm.label("_cp_gz_a_pos")
     asm.ldr_d_reg_lsl3(0, 2, 5)
@@ -1086,7 +1114,7 @@ def _emit_compute_period_subroutine(asm: Arm64Asm) -> None:
     asm.cbz(24, "_cp_gz_skip_h")
     asm.fcmp_d_zero(25)
     asm.b_cond("gt", "_cp_gz_h_pos")
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.b("_cp_gz_h_st")
     asm.label("_cp_gz_h_pos")
     asm.ldr_d_reg_lsl3(0, 3, 5)
@@ -1231,12 +1259,12 @@ def _emit_bennet_decompose_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(11, CTX_REG, CTX_BEN_EE)
     asm.movz(19, 0)  # n_common
 
-    asm.eor_v16b(16, 16, 16)        # v16 = (0.0, 0.0)
+    asm.movi_2d_zero(16)            # v16 = (0.0, 0.0)
     asm.ldr_q_lit(17, "c_one_2d")   # v17 = (1.0, 1.0)
     asm.ldr_q_lit(18, "c_half_2d")  # v18 = (0.5, 0.5)
-    asm.eor_v16b(19, 19, 19)        # v19 = sum_vol
-    asm.eor_v16b(20, 20, 20)        # v20 = sum_prc
-    asm.eor_v16b(21, 21, 21)        # v21 = sum_ee
+    asm.movi_2d_zero(19)            # v19 = sum_vol
+    asm.movi_2d_zero(20)            # v20 = sum_prc
+    asm.movi_2d_zero(21)            # v21 = sum_ee
 
     asm.label("_ben_vec2")
     asm.cmp_imm(0, 2)
@@ -1325,7 +1353,7 @@ def _emit_bennet_decompose_subroutine(asm: Arm64Asm) -> None:
 
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_ben_t_p0")
-    asm.eor_v16b(22, 22, 22)
+    asm.movi_2d_zero(22)
     asm.b("_ben_t_p0_st")
     asm.label("_ben_t_p0")
     asm.fdiv_d(22, 1, 0)
@@ -1337,7 +1365,7 @@ def _emit_bennet_decompose_subroutine(asm: Arm64Asm) -> None:
 
     asm.fcmp_d_zero(2)
     asm.b_cond("gt", "_ben_t_p1")
-    asm.eor_v16b(23, 23, 23)
+    asm.movi_2d_zero(23)
     asm.b("_ben_t_p1_st")
     asm.label("_ben_t_p1")
     asm.fdiv_d(23, 3, 2)
@@ -1361,7 +1389,7 @@ def _emit_bennet_decompose_subroutine(asm: Arm64Asm) -> None:
     asm.fmul_d(26, 26, 15)
     asm.fsub_d(27, 23, 22)
     asm.fmul_d(26, 26, 27)   # pe
-    asm.eor_v16b(27, 27, 27) # ee = 0
+    asm.movi_2d_zero(27)     # ee = 0
     asm.str_d_post(25, 9, 8)
     asm.str_d_post(26, 10, 8)
     asm.str_d_post(27, 11, 8)
@@ -1371,7 +1399,7 @@ def _emit_bennet_decompose_subroutine(asm: Arm64Asm) -> None:
     asm.b("_ben_done")
 
     asm.label("_ben_t_ee")
-    asm.eor_v16b(25, 25, 25)
+    asm.movi_2d_zero(25)
     asm.str_d_post(25, 9, 8)
     asm.str_d_post(25, 10, 8)
     asm.str_d_post(24, 11, 8)

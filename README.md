@@ -9,7 +9,7 @@
 On the published national **CMS Medicare Inpatient Hospitals — by Provider and Service** dataset for two consecutive calendar years (**CY2023 & CY2024**, released May 2025 & April 2026: **`292,306`** hospital × MS-DRG rows covering **~75%** of all Medicare FFS IPPS discharges after CMS's `< 11` cell suppression rule, **`2,945` / `2,906`** acute-care IPPS plus **IPPS-exempt Maryland** hospitals across **51** state/jurisdiction peer groups, **`570`** MS-DRG codes, **`$179.34B`** combined two-year total allowed payments), a single native invocation computes **`62,336` FP64 array outputs** (plus **`15` FP64 national summary header scalars** = **`62,351`** total FP64 outputs):
 1. **National MS-DRG Benchmark Prices & Provider Case-Mix Standardized Spending:** Actual allowed spend $C_p = \sum_k q_{pk} p_{pk}$, case-mix standardized expected spend $C_p^{\text{std}} = \sum_k q_{pk} \bar{p}_k$, standardized payment intensity ratio $\text{Intensity}_p = C_p / C_p^{\text{std}}$, allowed-to-charge ratio $\text{ACR}_p = C_p / C_p^{\text{sub}}$, Medicare program share $\text{MCR}_p = C_p^{\text{med}} / C_p$, and hospital clinical service concentration $\text{HHI}_p = 10{,}000 \sum_k (q_{pk} p_{pk} / C_p)^2$ via fused 4-wide NEON `.2d` scatter-accumulate and segmented multiply-accumulate across both years.
 2. **Exact Two-Period Midpoint Price-Volume Decomposition (Bennet 1920):** Decomposes CY2023 → CY2024 spending changes across all `570` MS-DRGs (`504` continuing, `30` exited, `36` entered) and all `51` state peer groups with exact algebraic closure ($\text{Price} + \text{Volume} + \text{Entry/Exit} = \Delta C$, national relative residual **`8.50e-16`**, max MS-DRG residual **`1.78e-16`**, max state residual **`9.89e-17`**, Parity Class A). **Crosswalk-adjusted interpretation:** pooling CMS FY2024 PCI DRG recoding (`246/247 → 321/322`) reverses the apparent raw volume gain (`+$0.98B`) to **`-$0.43B`** (`-$0.24B` when also pooling FY2025 spinal-fusion recoding), showing that **price growth (`+$2.58B` to `+$2.61B`) drove over 100% of the `+$2.52B` net allowed-spending increase**.
-3. **State Peer-Group Outlier Z-Scores & Tail Quantiles:** Two-pass centered mean, population variance, within-state hospital peer-group outlier Z-scores (`Intensity` and `ACR` for 2023 & 2024; `HHI` Z-scores and group/national Type-7 linear-interpolated **P90** / **P99** for 2024) via iterative in-place Heapsort — completing the full two-year pipeline (including a full post-compute IEEE-754 `0x7FF` finiteness scan over all `62,351` FP64 outputs) in **0.914 ms** (**319.9M rows/sec**) on Apple M5 (**1.08x** faster than fair `-O3 -mcpu=native` Scalar-C, **7.32x** faster than single-threaded NumPy/Pandas, and **byte-for-byte identical** to matched NEON-C).
+3. **State Peer-Group Outlier Z-Scores & Tail Quantiles:** Two-pass centered mean, population variance, within-state hospital peer-group outlier Z-scores (`Intensity` and `ACR` for 2023 & 2024; `HHI` Z-scores and group/national Type-7 linear-interpolated **P90** / **P99** for 2024) via iterative branchless in-place Heapsort — completing the full two-year pipeline (including a full post-compute IEEE-754 `0x7FF` finiteness scan over all `62,351` FP64 outputs) in **0.709 ms** (**412.4M rows/sec**) on Apple M5 Max (**1.18x** faster than fair `-O3 -mcpu=native` NEON-Intrinsics C, **1.46x** faster than fair `-O3 -mcpu=native` Scalar-C, **9.58x** faster than single-threaded NumPy/Pandas, and **byte-for-byte identical** to matched NEON-C).
 
 ![claimsbench-silicon benchmark](assets/claimsbench_benchmark.png)
 
@@ -61,45 +61,47 @@ For each state peer group $g \in \{0, \dots, 50\}$ and provider metric $x_p \in 
 
 ## Verified ARM64+NEON Machine Code (`otool -tvj dist/claimsbench_arm64`)
 
-`dist/claimsbench_arm64` contains **1,856** raw 32-bit instructions: **`7,424 B`** `__text` code + **`80 B`** `__const` rodata (**`16,638 B`** signed Mach-O binary including headers, page alignment, and inline SHA-256 `LC_CODE_SIGNATURE`; SHA-256 `c2df89a46be6...`). It emits **66** genuine 128-bit NEON `.2d` vector opcodes (`fmul.2d`, `fadd.2d`, `fsub.2d`, `fmla.2d`, `fdiv.2d`, `fcmgt.2d`, `dup.2d`, `faddp.2d`) with **0** undefined symbols (`nm -u`), **0** reg-31/SP/XZR/WZR hazards, **0** `x18` platform register uses, and **0** forbidden unordered FP branches. Verbatim `otool -tvj` excerpt of the hardware timer reads and fused L1D-gather 4-wide NEON `.2d` segmented provider reduction loop:
+`dist/claimsbench_arm64` contains **1,864** raw 32-bit instructions: **`7,456 B`** `__text` code + **`80 B`** `__const` rodata (**`16,638 B`** signed Mach-O binary including headers, page alignment, and inline SHA-256 `LC_CODE_SIGNATURE`; SHA-256 `a589841ed7a0...`). It emits **114** genuine 128-bit NEON `.2d` vector opcodes (`movi.2d`, `zip1.2d`, `zip2.2d`, `fmul.2d`, `fadd.2d`, `fsub.2d`, `fmla.2d`, `fdiv.2d`, `fcmgt.2d`, `dup.2d`, `faddp.2d`) with **0** `eor.16b` zero-idiom dependencies, **0** undefined symbols (`nm -u`), **0** reg-31/SP/XZR/WZR hazards, **0** `x18` platform register uses, and **0** forbidden unordered FP branches. Verbatim `otool -tvj` excerpt of the hardware timer reads, branchless Heapsort child selection, and fused L1D-gather 4-wide NEON `.2d` segmented provider reduction loop:
 
 | Address | Raw Hex | Disassembled ARM64+NEON Instruction | Role |
 | :--- | :--- | :--- | :--- |
 | `0x100001534` | `d5033fdf` | `isb` | Pipeline barrier before compute timer |
 | `0x100001538` | `d53be049` | `mrs x9, CNTVCT_EL0` | Read Apple Silicon virtual cycle counter |
 | `0x10000153c` | `d53be00a` | `mrs x10, CNTFRQ_EL0` | Read live counter frequency (Hz) |
-| `0x1000022f8` | `acc10420` | `ldp q0, q1, [x1], #0x20` | Load 4× FP64 discharges $q_{pk}$ |
-| `0x1000022fc` | `acc10c42` | `ldp q2, q3, [x2], #0x20` | Load 4× FP64 row allowed spend $q_{pk} p_{pk}$ |
-| `0x100002308` | `fc677b24` | `ldr d4, [x25, x7, lsl #3]` | Fused L1D gather of benchmark price $\bar{p}_k$ |
-| `0x100002310` | `6e180504` | `mov.d v4[1], v8[0]` | Pack paired $\bar{p}_k$ into NEON `.2d` lane |
-| `0x10000232c` | `acc11c86` | `ldp q6, q7, [x4], #0x20` | Load 4× FP64 submitted charges $s_{pk}$ |
-| `0x100002330` | `4e60d610` | `fadd.2d v16, v16, v0` | Accumulate provider discharges $Q_p$ (lo) |
-| `0x100002338` | `4e62d652` | `fadd.2d v18, v18, v2` | Accumulate provider actual spend $C_p$ (lo) |
-| `0x100002340` | `4e64cc14` | `fmla.2d v20, v0, v4` | Standardized spend $C_p^{\text{std}} \mathrel{+}= q_{pk} \bar{p}_k$ |
-| `0x100002348` | `4e66cc16` | `fmla.2d v22, v0, v6` | Submitted charges $C_p^{\text{sub}} \mathrel{+}= q_{pk} s_{pk}$ |
-| `0x100002350` | `acc10ca2` | `ldp q2, q3, [x5], #0x20` | Load 4× FP64 Medicare payment $m_{pk}$ |
-| `0x100002354` | `4e62cc18` | `fmla.2d v24, v0, v2` | Medicare payment $C_p^{\text{med}} \mathrel{+}= q_{pk} m_{pk}$ |
+| `0x100001ee4` | `6d4008e1` | `ldp d1, d2, [x7]` | Load both Heapsort children in one pair load |
+| `0x100001eec` | `9a86a0a5` | `csel x5, x5, x6, ge` | Branchless larger-child index selection |
+| `0x100001ef0` | `1e62ac21` | `fcsel d1, d1, d2, ge` | Branchless larger-child FP64 value selection |
+| `0x100002320` | `6f00e413` | `movi.2d v19, #0000000000000000` | Apple Silicon zero-cycle accumulator reset |
+| `0x100002330` | `28c12067` | `ldp w7, w8, [x3], #0x8` | Paired `svc_id` index load for L1D gather |
+| `0x100002338` | `acc10420` | `ldp q0, q1, [x1], #0x20` | Load 4× FP64 discharges $q_{pk}$ |
+| `0x10000233c` | `acc10c42` | `ldp q2, q3, [x2], #0x20` | Load 4× FP64 row allowed spend $q_{pk} p_{pk}$ |
+| `0x100002340` | `fc677b24` | `ldr d4, [x25, x7, lsl #3]` | Fused L1D gather of benchmark price $\bar{p}_k$ |
+| `0x100002358` | `4ec83884` | `zip1.2d v4, v4, v8` | Pack paired $\bar{p}_k$ into NEON `.2d` vector |
+| `0x100002360` | `4e60d610` | `fadd.2d v16, v16, v0` | Accumulate provider discharges $Q_p$ (lo) |
+| `0x100002370` | `4e66cc16` | `fmla.2d v22, v0, v6` | Submitted charges $C_p^{\text{sub}} \mathrel{+}= q_{pk} s_{pk}$ |
+| `0x100002378` | `4e6acc18` | `fmla.2d v24, v0, v10` | Medicare payment $C_p^{\text{med}} \mathrel{+}= q_{pk} m_{pk}$ |
+| `0x100002380` | `4e64cc14` | `fmla.2d v20, v0, v4` | Standardized spend $C_p^{\text{std}} \mathrel{+}= q_{pk} \bar{p}_k$ |
 
 **Mach-O & Hardware Timer Notes:**
 - **`LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib`:** Required by macOS `dyld` in Mach-O load commands, while `nm -u dist/claimsbench_arm64` exits 0 with **zero undefined symbol imports** and **zero `libc` calls** — all file I/O (`open`, `fstat64`, `ftruncate`, `lseek`, `write`, `close`), memory allocation (`SYS_mmap`), and exits execute raw XNU `svc #0x80` traps.
-- **Dual Clock Domains (`CNTFRQ_EL0`):** Under macOS 27.3.1 on Apple M5, `dist/claimsbench_arm64` (stamped with macOS 14.0 `LC_BUILD_VERSION`) reads `CNTFRQ_EL0 = 24,000,000 Hz` (~41.7 ns resolution), while `clang-21` C binaries read `CNTFRQ_EL0 = 1,000,000,000 Hz` (1.0 ns). Every native binary converts elapsed ticks dynamically via overflow-safe quotient/remainder arithmetic `(ticks / freq) * 1e9 + ((ticks % freq) * 1e9) / freq`, and subprocess `time.perf_counter()` wall-clock medians confirm full end-to-end consistency (**`3.838 ms`** ARM64 vs `4.426 ms` NEON-C vs `4.680 ms` Scalar-C — ARM64 wins end-to-end wall clock because it has zero `nm -u` symbol imports, avoiding `libc` CRT/allocator initialization and dynamic symbol binding).
+- **Dual Clock Domains (`CNTFRQ_EL0`):** Under macOS 27.3.1 on Apple M5 Max, `dist/claimsbench_arm64` (stamped with macOS 14.0 `LC_BUILD_VERSION`) reads `CNTFRQ_EL0 = 24,000,000 Hz` (~41.7 ns resolution), while `clang-21` C binaries read `CNTFRQ_EL0 = 1,000,000,000 Hz` (1.0 ns). Every native binary converts elapsed ticks dynamically via overflow-safe quotient/remainder arithmetic `(ticks / freq) * 1e9 + ((ticks % freq) * 1e9) / freq`, and subprocess `time.perf_counter()` wall-clock medians confirm full end-to-end consistency (**`4.184 ms`** ARM64 vs `5.057 ms` NEON-C vs `5.075 ms` Scalar-C — ARM64 wins end-to-end wall clock by `1.21x` because it has zero `nm -u` symbol imports, avoiding `libc` CRT/allocator initialization and dynamic symbol binding).
 
 ---
 
-## Benchmarks & FP64 Parity (Apple M5)
+## Benchmarks & FP64 Parity (Apple M5 Max)
 
-All three native engines run **25 interleaved rotating trials** after **10 warm-up passes** with **identical pre-timed memory preparation**: every engine explicitly zero-touches 100% of its output buffer and all scratch buffers before starting `CNTVCT_EL0` (`malloc` + `memset` + compiler memory barrier in both C baselines; 32-byte NEON `stp q` zero-fill in ARM64), and includes the full post-compute IEEE-754 `0x7FF` finiteness scan over all `62,351` FP64 outputs inside the timed region. Both C baselines compile with `-O3 -mcpu=native`. The Python NumPy/Pandas reference oracle runs **5 repetitions** (after warm-up) with `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`.
+All three native engines run **25 interleaved rotating trials** after **10 warm-up passes** with **identical pre-timed memory preparation**: every engine explicitly zero-touches 100% of its output buffer and all scratch buffers before starting `CNTVCT_EL0` (`malloc` + `memset` + compiler memory barrier in both C baselines; 32-byte NEON `stp q` zero-fill in ARM64), and includes the full post-compute IEEE-754 `0x7FF` finiteness scan over all `62,351` FP64 outputs inside the timed region. Both C baselines compile with strict IEEE-754 `-O3 -mcpu=native` (zero `-ffast-math`). The Python NumPy/Pandas reference oracle runs **5 repetitions** (after warm-up) with `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`.
 
-### Throughput & Latency (`data/benchmark_results.json`, Apple M5, macOS 27.3.1, Apple clang 21.0.0)
+### Throughput & Latency (`data/benchmark_results.json`, Apple M5 Max, macOS 27.3.1, Apple clang 21.0.0)
 
 | Engine | Median (ms) | Mean (ms) | Stdev (ms) | Min (ms) | Throughput (M rows/s) | Relative to ARM64 | Wall Median (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **NEON-Intrinsics C** (`-O3 -mcpu=native`, 142 `.2d` ops, `34.1 KB`) | **0.803** | 0.807 | 0.012 | 0.786 | **363.77** | **1.14x faster** | 4.426 |
-| **Raw ARM64+NEON** (`dist/claimsbench_arm64`, 66 `.2d` ops, **`16.6 KB`**) | **0.914** | 0.917 | 0.017 | 0.901 | **319.93** | 1.00x (baseline) | **3.838** |
-| **Scalar C** (`-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`, `34.1 KB`) | **0.986** | 0.985 | 0.014 | 0.957 | **296.35** | **1.08x slower** | 4.680 |
-| **Python Oracle** (independent `NumPy` + `Pandas`, 1-thread BLAS) | 6.691 | 6.721 | 0.167 | 6.556 | 43.69 | 7.32x slower | — |
+| **Raw ARM64+NEON** (`dist/claimsbench_arm64`, 114 `.2d` ops, **`16.6 KB`**) | **0.709** | 0.709 | 0.015 | 0.677 | **412.35** | **1.00x (fastest)** | **4.184** |
+| **NEON-Intrinsics C** (`-O3 -mcpu=native`, 142 `.2d` ops, `34.1 KB`) | **0.838** | 0.837 | 0.010 | 0.809 | **349.03** | **1.18x slower** | 5.057 |
+| **Scalar C** (`-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`, `34.1 KB`) | **1.034** | 1.034 | 0.012 | 0.998 | **282.62** | **1.46x slower** | 5.075 |
+| **Python Oracle** (independent `NumPy` + `Pandas`, 1-thread BLAS) | 6.790 | 6.839 | 0.088 | 6.768 | 43.05 | 9.58x slower | — |
 
-*Timing drift check:* Across the 25 interleaved reps, first-5 vs last-5 medians are flat across all three engines (`0.913 → 0.911 ms` ARM64, `0.810 → 0.803 ms` NEON-C, `0.989 → 0.986 ms` Scalar-C; `< 0.01 ms` drift). Rotating engine order on every repetition further protects relative speedups against any thermal frequency drift.
+*Timing drift check:* Across the 25 interleaved reps, first-5 vs last-5 medians stay stable across all three engines (`0.703 → 0.717 ms` ARM64, `0.838 → 0.842 ms` NEON-C, `1.034 → 1.034 ms` Scalar-C). Rotating engine order on every repetition further protects relative speedups against any thermal frequency drift.
 
 ### Dynamically Verified FP64 Parity Audit (`62,336` Array Values + `15` Summary Scalars)
 
@@ -178,8 +180,8 @@ uv run python scripts/plot_benchmark.py
 
 ## Scope, Limitations & Where We Lose
 
-1. **Where Compiled NEON-C Beats Raw ARM64 (`0.803 ms` vs `0.914 ms`, `1.14x`):** On the exact same algorithm with identical pre-zeroed output and scratch buffers, `clang-21 -O3 -mcpu=native` with `<arm_neon.h>` intrinsics beats `dist/claimsbench_arm64` by `1.14x` (`110 µs`) on pure compute-only `CNTVCT_EL0` latency (`0.803 ms` vs `0.914 ms`), benefitting from `142` `.2d` opcodes (including 8-wide unrolled HHI) and instruction scheduling across `Heapsort` and peer-group loops. Meanwhile, `dist/claimsbench_arm64` **beats fair `-O3 -mcpu=native` Scalar-C by `1.08x`** (`0.914 ms` vs `0.986 ms`), beats single-threaded NumPy/Pandas by **`7.32x`** (`0.914 ms` vs `6.691 ms`), is **`2.05x` smaller** (`16.6 KB` vs `34.1 KB`), achieves **byte-for-byte identical** FP64 output to NEON-C, and **wins end-to-end subprocess wall clock** (`3.838 ms` vs `4.426 ms` NEON-C / `4.680 ms` Scalar-C).
-2. **Memory-Bandwidth vs Cache Residency Scaling:** The full two-year CMS Inpatient dataset (`292,306` rows, `10.57 MB` binary + `1.2 MB` scratchpad) fits within Apple M5's L2/SLC cache hierarchy (`~296–364M rows/sec`). Scaling to multi-million-row Part B claims (`~10M` rows, `> 360 MB` binary) shifts the bottleneck to unified DRAM bandwidth (~100–150 GB/s), where single-threaded binaries converge and multi-threaded C or columnar engines like DuckDB outperform single-threaded code.
+1. **Where Raw ARM64 Wins — and Where C/Rust Remains Better Engineered:** After eliminating genuine assembly-side microarchitectural handicaps (replacing 41 `eor.16b` self-XORs with Apple Silicon zero-cycle `movi.2d #0`, eliminating 50/50 branch mispredictions in `_heapsort_f64` with branchless `csel`/`fcsel` + paired `ldp d1, d2`, and replacing scalar `ldr w`/`ext`/`ins` with `ldp w`/`zip1.2d`/`zip2.2d`), `dist/claimsbench_arm64` beats fair `-O3 -mcpu=native` NEON-C by **`1.18x`** on compute-only `CNTVCT_EL0` latency (**`0.709 ms`** vs `0.838 ms`), beats Scalar-C by **`1.46x`** (`1.034 ms`), beats single-threaded NumPy/Pandas by **`9.58x`** (`6.790 ms`), is **`2.05x` smaller** (`16.6 KB` vs `34.1 KB`), achieves **byte-for-byte identical** FP64 output to NEON-C, and wins end-to-end subprocess wall clock by **`1.21x`** (`4.184 ms` vs `5.057 ms`). However, C/Rust still wins on cross-platform portability (`x86_64`/Linux), compile-time safety, and trivial multi-core scaling.
+2. **Memory-Bandwidth vs Cache Residency Scaling:** The full two-year CMS Inpatient dataset (`292,306` rows, `10.57 MB` binary + `1.2 MB` scratchpad) fits within Apple M5 Max's L2/SLC cache hierarchy (`~283–412M rows/sec`). Scaling to multi-million-row Part B claims (`~10M` rows, `> 360 MB` binary) shifts the bottleneck to unified DRAM bandwidth (~100–150 GB/s), where single-threaded binaries converge and multi-threaded C or columnar engines like DuckDB outperform single-threaded code.
 3. **Medicare Coverage & Administrative Data Limitations:**
    - **Original Fee-for-Service (FFS) Medicare Part A Only:** Excludes Medicare Advantage (Part C), Medicaid, commercial payers, uninsured stays, non-IPPS Critical Access Hospitals, and outpatient/Part B services.
    - **CMS `< 11` Cell Suppression (~75% IPPS coverage):** Hospital × MS-DRG cells with `1–10` annual discharges are omitted by CMS. Published hospital discharge sums do not represent complete hospital activity, and small rural hospitals' computed `HHI_p` reflects concentration across their *published* MS-DRGs (overstating concentration when only 1–3 DRGs clear the suppression floor).
@@ -203,12 +205,26 @@ uv run python scripts/plot_benchmark.py
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (claimsbench-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.88×` vs matched NEON-C / LLVM).** Memory-bandwidth-bound streaming pass: matched NEON-C wins compute by 1.14× (0.803 vs 0.914 ms), while raw ARM64 wins cold CLI wall time by 1.15× (3.84 vs 4.43 ms) due to 16.6 KB zero-dylib startup. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+> **Empirical Verdict (claimsbench-silicon):** **Modest Raw ARM64+NEON Win (`1.18×` compute, `1.21×` cold CLI wall time vs matched strict IEEE-754 NEON-C / LLVM), while Rust / C remains preferable for portable multi-core production.** Once the genuine assembly-side handicaps (`eor.16b` zero-idiom dependencies and branchy Heapsort child selection) were fixed, raw ARM64+NEON beats fair `-O3 -mcpu=native` NEON-C (`0.709 ms` vs `0.838 ms`) with bit-for-bit identical FP64 output (`0.00e+00` delta across all `62,351` values) via fused L1D-hot interleaved `svc_QC` scatter, branchless hold-value Heapsort, and 4-wide GP `0x7FF` finiteness checks. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend, Rust/C remains the better general-purpose choice whenever `x86_64`/Linux portability, memory safety, or multi-core `rayon`/`pthread` scaling is needed.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`CMS Medicare 292k Rows Bennet Price-Volume + HHI`) | **`0.914 ms`** (`1.00×`) | `0.803 ms` (**`0.88×`**) | `0.986 ms` (`1.08×`) | 6.691 ms (`7.3×` vs Python NumPy/Pandas) |
-| **Binary Footprint & Imports** | **`16,638 B`**, `185` NEON/Q ops, **`0` libc/libm imports** | `34,064 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`CMS Medicare 292k Rows Bennet Price-Volume + HHI`) | **`0.709 ms`** (`1.00×`) | `0.838 ms` (**`1.18×`** slower) | `1.034 ms` (`1.46×` slower) | 6.790 ms (`9.58×` vs Python NumPy/Pandas) |
+| **Binary Footprint & Imports** | **`16,638 B`**, `114` `.2d` ops (`168` NEON/Q), **`0` libc/libm imports** | `34,064 B` (`clang`/LLVM; same backend as `rustc`) | `34,112 B` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+---
+
+## Lower-Tail Two-Sided Audit Receipt (Apple M5 Max, Dec 25, 2026)
+
+| Field | Value |
+| :--- | :--- |
+| `arm64_ms` | **`0.7089 ms`** (25-rep interleaved median, `min 0.6774 ms`; pre-fix live M5 Max: `0.9086 ms`) |
+| `fair_c_ms` | **`0.8375 ms`** (`clang-21 -O3 -mcpu=native` NEON-C, `min 0.8089 ms`; pre-fix live M5 Max: `0.7892 ms`) |
+| `live_ratio` | **`1.181x`** (`fair_c_ms / arm64_ms`, post-fix; pre-fix live M5 Max: `0.869x`) |
+| `prior_ratio` | **`0.879x`** (`0.8035 / 0.9137 ms`, prior Apple M5 receipt) |
+| `asm_handicap_found` | **`yes`** — (1) 50/50 unpredictable `b.ge` child-selection branch in `_heapsort_f64` (`+227 µs` penalty vs Clang's branchless `csel`), fixed via branchless `csel`/`fcsel` + paired `ldp d1, d2` + split build/extract phases (`561 µs → 317 µs`); (2) `41` `eor.16b v, v, v` zero-idiom false dependencies (12 per provider × 5,851 providers), replaced with Apple Silicon zero-cycle `movi.2d v, #0` (`0` `eor.16b`, `41` `movi.2d`); (3) scalar `ldr w` + `ext`/`ins` shuffles in `_cp_p1ab_vec4` and late `p_med` load / redundant short-provider merges in `_cp_p1c_vec4`, fixed with `ldp w`, `zip1.2d`/`zip2.2d`, hoisted `p_med` loads, and short-provider fast path — preserving **100% bit-for-bit identical FP64 output** (`0.00e+00`) |
+| `c_ffast_math_check` | **`clean`** — strict IEEE-754 (`-O3 -mcpu=native -Wall -Wextra -Werror`, zero `-ffast-math`/`-Ofast` in source, `scripts/verify.sh`, or disassembly) |
+| `verdict` | **`ARM64_WINS_AFTER_FIX`** (`1.181x` vs fair NEON-C, `1.459x` vs fair Scalar-C, `9.58x` vs Python oracle; `scripts/verify.sh` 6/6 gates PASS) |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
